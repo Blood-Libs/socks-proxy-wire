@@ -1,0 +1,377 @@
+/// Unit tests and zero-allocation budget proofs for HAProxy PROXY Protocol v2 (`proxy_v2.blood`):
+/// binary headers, all address families, zero-copy `TlvIter`, typed TLVs (ALPN, Authority,
+/// CRC32C Castagnoli, NoOp, UniqueId, SSL + sub-TLVs, NetNs, AWS VPC Endpoint ID), auto-detect
+/// `parse_header`, and `V2Builder` / `encode_v2`.
+namespace socks_proxy_wire
+
+priv fn v2_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn expect_v2_err(input: [u8], want: ProxyError) {
+    let ok: bool = try {
+        let _ = parse_v2(input)?
+        false
+    } catch {
+        e => e == want,
+    }
+    assert ok
+}
+
+test "v2_ipv4_ipv6_unix_unspec_and_trailing_bytes" {
+    // Canonical IPv4 Datagram + NoOp TLV from misalcedo/ppp doctest
+    let wire_v4: [u8; 32] = [
+        0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8, 0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8,
+        0x21u8, 0x12u8, 0x00u8, 0x10u8,
+        127u8, 0u8, 0u8, 1u8, 192u8, 168u8, 1u8, 1u8, 0u8, 80u8, 1u8, 187u8,
+        0x04u8, 0x00u8, 0x01u8, 42u8,
+    ]
+    let h4: V2Header = parse_v2(wire_v4)?
+    assert h4.version == .Two
+    assert h4.command == .Proxy
+    assert h4.family == .Inet
+    assert h4.protocol == .Dgram
+    assert h4.payload_len == 16u16
+    assert h4.consumed() == 32u64
+    assert h4.addresses == .Inet(Ipv4Pair.new(
+        Ipv4Addr.new(127u8, 0u8, 0u8, 1u8),
+        Ipv4Addr.new(192u8, 168u8, 1u8, 1u8),
+        80u16,
+        443u16,
+    ))
+    let it4: TlvIter = h4.tlvs(wire_v4)
+    let .Some(t0) = it4.next_typed()? else { assert false; return }
+    assert t0 is .NoOp(p) && p.len() == 1u64 && p[0u64] == 42u8
+    assert it4.next()? is .None
+
+    // Local + Unspec with trailing app bytes
+    let wire_loc: [u8; 18] = [
+        0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8, 0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8,
+        0x20u8, 0x00u8, 0x00u8, 0x00u8,
+        0x47u8, 0x45u8,
+    ]
+    let hl: V2Header = parse_v2(wire_loc)?
+    assert hl.command == .Local && hl.family == .Unspec && hl.protocol == .Unspec
+    assert hl.consumed() == 16u64
+    assert hl.tlv_bytes(wire_loc).len() == 0u64
+
+    // Unix socket header with Authority + NetNs TLVs
+    let ub: V2Builder = V2Builder.for_unix(
+        .Proxy,
+        .Stream,
+        std.bytes.of_str("/run/haproxy/client.sock").view_of(),
+        std.bytes.of_str("/run/backend/app.sock").view_of(),
+    )?
+    ub.push_authority(std.bytes.of_str("unix.internal").view_of())?
+    ub.push_netns(std.bytes.of_str("/var/run/netns/prod").view_of())?
+    let unix_wire: Vec<u8> = ub.finish()?
+    let hu: V2Header = parse_v2(unix_wire.view_of())?
+    assert hu.family == .Unix && hu.addresses == .Unix
+    assert hu.consumed() == unix_wire.len()
+    let src_u: [u8] = hu.unix_src_bytes(unix_wire.view_of())
+    let dst_u: [u8] = hu.unix_dst_bytes(unix_wire.view_of())
+    assert src_u.len() == 108u64 && dst_u.len() == 108u64
+    assert v2_bytes_eq(src_u[0u64..24u64], std.bytes.of_str("/run/haproxy/client.sock").view_of())
+    assert src_u[24u64] == 0u8
+    assert v2_bytes_eq(dst_u[0u64..21u64], std.bytes.of_str("/run/backend/app.sock").view_of())
+}
+
+test "v2_all_typed_tlvs_ssl_sub_tlvs_aws_vpce_and_crc32c" {
+    let sub: SslSubTlvBuilder = SslSubTlvBuilder.new()
+    sub.push_version("TLSv1.3")?
+    sub.push_cn("client.example.org")?
+    sub.push_cipher("TLS_AES_256_GCM_SHA384")?
+    sub.push_sig_alg("SHA256")?
+    sub.push_key_alg("EC256")?
+
+    let b: V2Builder = V2Builder.for_ipv6(
+        .Proxy,
+        .Stream,
+        Ipv6Pair.new(
+            Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x10u16]),
+            Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x20u16]),
+            55000u16,
+            443u16,
+        ),
+    )
+    b.push_alpn(std.bytes.of_str("h2").view_of())?
+    b.push_authority(std.bytes.of_str("api.example.org").view_of())?
+    // Put CRC32C in the middle of the TLV sequence to prove non-trailing CRC32C works!
+    b.with_crc32c()?
+    b.push_noop(3u64)?
+    b.push_unique_id([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+    b.push_ssl(PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN | PP2_CLIENT_CERT_SESS, 0u32, sub.as_bytes())?
+    b.push_netns(std.bytes.of_str("ns-edge-01").view_of())?
+    b.push_aws_vpce_id(std.bytes.of_str("vpce-0123456789abcdef0").view_of())?
+    b.push_tlv(0xEEu8, [0xAAu8, 0xBBu8])?
+    let wire: Vec<u8> = b.finish()?
+
+    let h: V2Header = parse_v2(wire.view_of())?
+    assert h.consumed() == wire.len()
+
+    // Verify CRC32C succeeds
+    let crc_opt: Option<u32> = h.verify_crc32c(wire.view_of())?
+    assert crc_opt is .Some(_)
+
+    // Walk every typed TLV and verify exact values
+    let it: TlvIter = h.tlvs(wire.view_of())
+    let .Some(t1) = it.next_typed()? else { assert false; return }
+    assert t1 is .Alpn(v) && v2_bytes_eq(v, std.bytes.of_str("h2").view_of())
+
+    let .Some(t2) = it.next_typed()? else { assert false; return }
+    assert t2 is .Authority(v) && v2_bytes_eq(v, std.bytes.of_str("api.example.org").view_of())
+
+    let .Some(t3) = it.next_typed()? else { assert false; return }
+    assert t3 is .Crc32c(c) && crc_opt == .Some(c)
+
+    let .Some(t4) = it.next_typed()? else { assert false; return }
+    assert t4 is .NoOp(v) && v.len() == 3u64
+
+    let .Some(t5) = it.next_typed()? else { assert false; return }
+    assert t5 is .UniqueId(v) && v2_bytes_eq(v, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+
+    let .Some(t6) = it.next_typed()? else { assert false; return }
+    let .Ssl(ssl) = t6 else { assert false; return }
+    assert ssl.has_ssl() && ssl.has_cert_conn() && ssl.has_cert_sess() && ssl.is_verified()
+    let sit: TlvIter = ssl.sub_tlv_iter()
+    let .Some(st1) = sit.next_typed()? else { assert false; return }
+    assert st1 is .SslVersion(v) && v2_bytes_eq(v, std.bytes.of_str("TLSv1.3").view_of())
+    let .Some(st2) = sit.next_typed()? else { assert false; return }
+    assert st2 is .SslCn(v) && v2_bytes_eq(v, std.bytes.of_str("client.example.org").view_of())
+    let .Some(st3) = sit.next_typed()? else { assert false; return }
+    assert st3 is .SslCipher(v) && v2_bytes_eq(v, std.bytes.of_str("TLS_AES_256_GCM_SHA384").view_of())
+    let .Some(st4) = sit.next_typed()? else { assert false; return }
+    assert st4 is .SslSigAlg(v) && v2_bytes_eq(v, std.bytes.of_str("SHA256").view_of())
+    let .Some(st5) = sit.next_typed()? else { assert false; return }
+    assert st5 is .SslKeyAlg(v) && v2_bytes_eq(v, std.bytes.of_str("EC256").view_of())
+    assert sit.next_typed()? is .None
+
+    let .Some(t7) = it.next_typed()? else { assert false; return }
+    assert t7 is .NetNs(v) && v2_bytes_eq(v, std.bytes.of_str("ns-edge-01").view_of())
+
+    let .Some(t8) = it.next_typed()? else { assert false; return }
+    assert t8 is .AwsVpcEndpointId(v) && v2_bytes_eq(v, std.bytes.of_str("vpce-0123456789abcdef0").view_of())
+
+    let .Some(t9) = it.next_typed()? else { assert false; return }
+    assert t9 is .Custom { kind: 0xEEu8, value } && v2_bytes_eq(value, [0xAAu8, 0xBBu8])
+
+    assert it.next_typed()? is .None
+
+    // Tampering a single bit anywhere in header must fail CRC32C verification
+    let tampered: Vec<u8> = wire.clone()
+    tampered[18u64] = tampered[18u64] ^ 0x01u8
+    let ht: V2Header = parse_v2(tampered.view_of())?
+    let failed_crc: bool = try {
+        let _ = ht.verify_crc32c(tampered.view_of())?
+        false
+    } catch {
+        ProxyError.Crc32cMismatch { .. } => true,
+        _ => ?,
+    }
+    assert failed_crc
+}
+
+test "v2_error_cases_and_tlv_truncation" {
+    // Incomplete prefix & incomplete payload
+    expect_v2_err([0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8], .Incomplete { needed: 11u64 })
+    expect_v2_err(V2_SIGNATURE, .Incomplete { needed: 4u64 })
+    expect_v2_err([0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x01u8], .InvalidPrefix)
+
+    // Invalid version, command, family, protocol, address length
+    let mut_hdr: Vec<u8> = encode_v2(
+        .Proxy,
+        .Stream,
+        .Inet(Ipv4Pair.new(Ipv4Addr.localhost(), Ipv4Addr.localhost(), 80u16, 443u16)),
+        [],
+        false,
+    )?
+    // Bad version 0x10
+    let bad_ver: Vec<u8> = mut_hdr.clone()
+    bad_ver[12u64] = 0x11u8
+    expect_v2_err(bad_ver.view_of(), .InvalidVersion { raw: 0x10u8 })
+
+    // Bad command 0x03
+    let bad_cmd: Vec<u8> = mut_hdr.clone()
+    bad_cmd[12u64] = 0x23u8
+    expect_v2_err(bad_cmd.view_of(), .InvalidCommand { raw: 0x03u8 })
+
+    // Bad family 0x50
+    let bad_fam: Vec<u8> = mut_hdr.clone()
+    bad_fam[13u64] = 0x51u8
+    expect_v2_err(bad_fam.view_of(), .InvalidAddressFamily { raw: 0x50u8 })
+
+    // Bad protocol 0x07
+    let bad_proto: Vec<u8> = mut_hdr.clone()
+    bad_proto[13u64] = 0x17u8
+    expect_v2_err(bad_proto.view_of(), .InvalidProtocol { raw: 0x07u8 })
+
+    // Declared payload length too short for IPv4 (8 < 12)
+    let short_addr: Vec<u8> = mut_hdr.clone()
+    short_addr[15u64] = 8u8
+    expect_v2_err(short_addr.view_of(), .InvalidAddressesLength { len: 8u64, required: 12u64 })
+
+    // Truncated body
+    expect_v2_err(mut_hdr.view_of()[0u64..26u64], .Incomplete { needed: 2u64 })
+
+    // Truncated TLV (declares 5 bytes, only 2 present)
+    let bad_tlv_iter: TlvIter = TlvIter.new([0x01u8, 0x00u8, 0x05u8, 0x61u8, 0x62u8])
+    let got_trunc: bool = try {
+        let _ = bad_tlv_iter.next()?
+        false
+    } catch {
+        ProxyError.TruncatedTlv { kind: 0x01u8, declared_len: 5u16 } => true,
+        _ => ?,
+    }
+    assert got_trunc
+    assert bad_tlv_iter.next()? is .None
+
+    // Leftover bytes (< 3 bytes)
+    let leftover_iter: TlvIter = TlvIter.new([0x04u8, 0x00u8])
+    let got_leftover: bool = try {
+        let _ = leftover_iter.next()?
+        false
+    } catch {
+        ProxyError.TlvLeftovers { remaining: 2u64 } => true,
+        _ => ?,
+    }
+    assert got_leftover
+}
+
+test "auto_detect_parse_header_v1_and_v2" {
+    let v1_bytes: Vec<u8> = encode_v1(.Tcp4(Ipv4Pair.new(
+        Ipv4Addr.new(10u8, 1u8, 2u8, 3u8),
+        Ipv4Addr.new(10u8, 4u8, 5u8, 6u8),
+        12345u16,
+        8080u16,
+    )))
+    let v2_bytes: Vec<u8> = encode_v2(
+        .Proxy,
+        .Stream,
+        .Inet(Ipv4Pair.new(
+            Ipv4Addr.new(172u8, 16u8, 0u8, 1u8),
+            Ipv4Addr.new(172u8, 16u8, 0u8, 2u8),
+            50000u16,
+            443u16,
+        )),
+        [],
+        true,
+    )?
+
+    let p1: ProxyHeader = parse_header(v1_bytes.view_of())?
+    assert p1 is .V1(_) && p1.consumed() == v1_bytes.len()
+
+    let p2: ProxyHeader = parse_header(v2_bytes.view_of())?
+    assert p2 is .V2(h2) && p2.consumed() == v2_bytes.len() && h2.verify_crc32c(v2_bytes.view_of())? is .Some(_)
+
+    assert parse_header_status([]) == .Incomplete { needed: 1u64 }
+    assert parse_header_status(std.bytes.of_str("GET / HTTP/1.1\r\n").view_of()) == .Error(.InvalidPrefix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_zero_alloc_parse_and_tlv_walk(v2_raw: [u8], v1_raw: [u8]) -> u64 fails { ProxyError } {
+    let p1: ProxyHeader = parse_header(v1_raw)?
+    let p2: ProxyHeader = parse_header(v2_raw)?
+    let acc: u64 = p1.consumed() + p2.consumed()
+    let .V2(h2) = p2 else { return acc }
+    let hdr_slice: [u8] = h2.header_bytes(v2_raw)
+    let it: TlvIter = h2.tlvs(v2_raw)
+    loop {
+        let .Some(raw) = it.next()? else { break }
+        acc += raw.kind.to_u64() + raw.value.len()
+        if raw.kind == PP2_TYPE_CRC32C {
+            let crc: u32 = verify_raw_crc32c_tlv(hdr_slice, raw)?
+            acc += (crc & 0xFFu32).to_u64()
+        } else if raw.kind == PP2_TYPE_SSL {
+            let .Ssl(ssl) = raw.parse_typed()? else { break }
+            let sit: TlvIter = ssl.sub_tlv_iter()
+            loop {
+                let .Some(st) = sit.next()? else { break }
+                acc += st.value.len()
+            }
+        }
+    }
+    acc
+}
+
+test "v2_tlv_and_crc32c_zero_heap_allocs_budget" {
+    let sub: SslSubTlvBuilder = SslSubTlvBuilder.new()
+    sub.push_version("TLSv1.3")?
+    sub.push_cipher("TLS_AES_128_GCM_SHA256")?
+    let b: V2Builder = V2Builder.for_ipv4(
+        .Proxy,
+        .Stream,
+        Ipv4Pair.new(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8), Ipv4Addr.new(10u8, 0u8, 0u8, 2u8), 51000u16, 443u16),
+    )
+    b.push_alpn(std.bytes.of_str("h2").view_of())?
+    b.push_authority(std.bytes.of_str("edge.example.com").view_of())?
+    b.push_ssl(PP2_CLIENT_SSL, 0u32, sub.as_bytes())?
+    b.with_crc32c()?
+    let v2_raw: Vec<u8> = b.finish()?
+    let v1_raw: Vec<u8> = encode_v1(.Unknown)
+
+    let total: u64 = v2_zero_alloc_parse_and_tlv_walk(v2_raw.view_of(), v1_raw.view_of())?
+    assert total > v2_raw.len() + v1_raw.len()
+}
+
+test "v2_unspec_payload_and_typed_tlv_length_validation" {
+    // AF_UNSPEC with non-zero payload succeeds parse_v2 (matches ppp no_tlvs_unspec)
+    let raw_unspec: [u8; 28] = [
+        0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8, 0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8,
+        0x21u8, 0x00u8, 0x00u8, 0x0Cu8,
+        127u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 2u8, 0u8, 80u8, 1u8, 187u8,
+    ]
+    let hu: V2Header = parse_v2(raw_unspec)?
+    assert hu.family == .Unspec && hu.protocol == .Unspec && hu.payload_len == 12u16 && hu.consumed() == 28u64
+
+    // Invalid CRC32C length (2 bytes != 4) rejected by parse_typed
+    let bad_crc_wire: [u8; 5] = [PP2_TYPE_CRC32C, 0x00u8, 0x02u8, 0x01u8, 0x02u8]
+    let crc_len_err: bool = try {
+        let it_c: TlvIter = TlvIter.new(bad_crc_wire)
+        let _ = it_c.next_typed()?
+        false
+    } catch {
+        ProxyError.InvalidTlvLength { kind: 0x03u8, len: 2u16 } => true,
+        _ => ?,
+    }
+    assert crc_len_err
+
+    // Invalid SSL length (4 bytes < 5) rejected by parse_typed
+    let bad_ssl_wire: [u8; 7] = [PP2_TYPE_SSL, 0x00u8, 0x04u8, 1u8, 0u8, 0u8, 0u8]
+    let ssl_len_err: bool = try {
+        let it_s: TlvIter = TlvIter.new(bad_ssl_wire)
+        let _ = it_s.next_typed()?
+        false
+    } catch {
+        ProxyError.InvalidTlvLength { kind: 0x20u8, len: 4u16 } => true,
+        _ => ?,
+    }
+    assert ssl_len_err
+
+    // AWS TLV with non-0x01 subtype falls back cleanly to Custom
+    let aws_other_wire: [u8; 5] = [PP2_TYPE_AWS, 0x00u8, 0x02u8, 0x02u8, 0x41u8]
+    let it_a: TlvIter = TlvIter.new(aws_other_wire)
+    assert it_a.next_typed()? is .Some(.Custom { kind: 0xEAu8, .. })
+}
+
+test "v2_crc32c_known_castagnoli_vector_and_local_aws_tlv" {
+    // Verify std.hash.crc32c matches standard Castagnoli test vector "123456789" -> 0xE3069283
+    assert std.hash.crc32c(std.bytes.of_str("123456789").view_of()) == 0xE306_9283u32
+
+    // AWS NLB style LOCAL + UNSPEC header carrying PP2_TYPE_AWS VPCE ID + CRC32C
+    let b: V2Builder = V2Builder.for_unspec(.Local, .Unspec)
+    b.push_aws_vpce_id(std.bytes.of_str("vpce-0abcdef1234567890").view_of())?
+    b.with_crc32c()?
+    let wire: Vec<u8> = b.finish()?
+    let h: V2Header = parse_v2(wire.view_of())?
+    assert h.command == .Local && h.family == .Unspec
+    assert h.verify_crc32c(wire.view_of())? is .Some(_)
+    let it: TlvIter = h.tlvs(wire.view_of())
+    let .Some(t0) = it.next_typed()? else { assert false; return }
+    assert t0 is .AwsVpcEndpointId(v) && v2_bytes_eq(v, std.bytes.of_str("vpce-0abcdef1234567890").view_of())
+}

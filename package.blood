@@ -1,0 +1,11 @@
+/// Pure Blood sans-I/O binary and text wire codecs for HAProxy PROXY Protocol v1 & v2
+/// (including zero-allocation TLV iteration, SSL sub-TLVs, AWS PrivateLink, and CRC32C)
+/// and SOCKS4 / SOCKS4a / SOCKS5 (RFC 1928, RFC 1929 Username/Password, UDP Associate).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "socks_proxy_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

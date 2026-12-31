@@ -1,0 +1,274 @@
+/// Unit tests and zero-allocation budget proofs for HAProxy PROXY Protocol v1 (`proxy_v1.blood`)
+/// and strict IPv4 / IPv6 / port parsers (`addr.blood`).
+/// Ports canonical vectors and strict edge cases from `misalcedo/ppp/src/v1/mod.rs`.
+namespace socks_proxy_wire
+
+priv fn v1_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn expect_v1_err(input: [u8], want: ProxyError) {
+    let ok: bool = try {
+        let _ = parse_v1(input)?
+        false
+    } catch {
+        e => e == want,
+    }
+    assert ok
+}
+
+priv fn expect_v1_incomplete(input: [u8]) {
+    let ok: bool = try {
+        let _ = parse_v1(input)?
+        false
+    } catch {
+        e => e.is_incomplete(),
+    }
+    assert ok
+}
+
+test "v1_tcp4_exact_and_trailing_payload" {
+    let raw: Vec<u8> = std.bytes.of_str("PROXY TCP4 255.255.255.255 192.168.1.101 80 65535\r\nGET / HTTP/1.1\r\n")
+    let hdr: V1Header = parse_v1(raw.view_of())?
+    assert hdr.consumed == 51u64
+    assert hdr.protocol() == .Tcp4
+    assert hdr.addresses == .Tcp4(Ipv4Pair.new(
+        Ipv4Addr.new(255u8, 255u8, 255u8, 255u8),
+        Ipv4Addr.new(192u8, 168u8, 1u8, 101u8),
+        80u16,
+        65535u16,
+    ))
+    assert v1_bytes_eq(
+        hdr.header_bytes(raw.view_of()),
+        std.bytes.of_str("PROXY TCP4 255.255.255.255 192.168.1.101 80 65535\r\n").view_of(),
+    )
+
+    // Port 0 and IP 0.0.0.0 are valid (single zero digits)
+    let zero_line: Vec<u8> = std.bytes.of_str("PROXY TCP4 0.0.0.0 127.0.0.1 0 0\r\n")
+    let zh: V1Header = parse_v1(zero_line.view_of())?
+    assert zh.addresses == .Tcp4(Ipv4Pair.new(
+        Ipv4Addr.unspecified(),
+        Ipv4Addr.localhost(),
+        0u16,
+        0u16,
+    ))
+}
+
+test "v1_tcp6_full_compressed_wildcard_and_ipv4_mapped" {
+    // Full 8-group IPv6
+    let full: Vec<u8> = std.bytes.of_str(
+        "PROXY TCP6 1234:5678:90ab:cdef:fedc:ba09:8765:4321 4321:8765:ba09:fedc:cdef:90ab:5678:1234 443 65535\r\nHi!",
+    )
+    let h1: V1Header = parse_v1(full.view_of())?
+    assert h1.consumed == 102u64
+    assert h1.addresses == .Tcp6(Ipv6Pair.new(
+        Ipv6Addr.from_segments([0x1234u16, 0x5678u16, 0x90ABu16, 0xCDEFu16, 0xFEDCu16, 0xBA09u16, 0x8765u16, 0x4321u16]),
+        Ipv6Addr.from_segments([0x4321u16, 0x8765u16, 0xBA09u16, 0xFEDCu16, 0xCDEFu16, 0x90ABu16, 0x5678u16, 0x1234u16]),
+        443u16,
+        65535u16,
+    ))
+
+    // Leading ::, wildcard ::, trailing ::, single-zero ::, and IPv4-embedded ::ffff:192.0.2.128
+    let cases: Vec<str> = [
+        "PROXY TCP6 ::1 :: 80 443\r\n",
+        "PROXY TCP6 ffff:: ffff::ffff 1 65535\r\n",
+        "PROXY TCP6 ffff:ffff:ffff:ffff::ffff:ffff:ffff ::ffff:192.0.2.128 8080 9090\r\n",
+    ]
+    let c0: V1Header = parse_v1(std.bytes.of_str(cases[0u64]).view_of())?
+    assert c0.addresses == .Tcp6(Ipv6Pair.new(Ipv6Addr.localhost(), Ipv6Addr.unspecified(), 80u16, 443u16))
+
+    let c1: V1Header = parse_v1(std.bytes.of_str(cases[1u64]).view_of())?
+    assert c1.addresses == .Tcp6(Ipv6Pair.new(
+        Ipv6Addr.from_segments([0xFFFFu16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]),
+        Ipv6Addr.from_segments([0xFFFFu16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0xFFFFu16]),
+        1u16,
+        65535u16,
+    ))
+
+    let c2: V1Header = parse_v1(std.bytes.of_str(cases[2u64]).view_of())?
+    assert c2.addresses == .Tcp6(Ipv6Pair.new(
+        Ipv6Addr.from_segments([0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16, 0u16, 0xFFFFu16, 0xFFFFu16, 0xFFFFu16]),
+        Ipv6Addr.from_segments([0u16, 0u16, 0u16, 0u16, 0u16, 0xFFFFu16, 0xC000u16, 0x0280u16]),
+        8080u16,
+        9090u16,
+    ))
+}
+
+test "v1_unknown_short_and_max_107_bytes" {
+    let short_u: Vec<u8> = std.bytes.of_str("PROXY UNKNOWN\r\nTwo")
+    let h0: V1Header = parse_v1(short_u.view_of())?
+    assert h0.addresses == .Unknown
+    assert h0.consumed == 15u64
+    assert h0.protocol() == .Unknown
+
+    // Worst-case 107-byte UNKNOWN header from HAProxy spec & ppp
+    let worst: Vec<u8> = std.bytes.of_str(
+        "PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n",
+    )
+    assert worst.len() == 107u64
+    let h1: V1Header = parse_v1(worst.view_of())?
+    assert h1.addresses == .Unknown
+    assert h1.consumed == 107u64
+
+    // 109-byte UNKNOWN header must fail with HeaderTooLong
+    let too_long: Vec<u8> = std.bytes.of_str(
+        "PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535  \r\n",
+    )
+    expect_v1_err(too_long.view_of(), .HeaderTooLong { len: 109u64 })
+
+    // Invalid UTF-8 inside UNKNOWN ignored region
+    let bad_utf8: [u8; 18] = [
+        80u8, 82u8, 79u8, 88u8, 89u8, 32u8,
+        85u8, 78u8, 75u8, 78u8, 79u8, 87u8, 78u8, 32u8,
+        0xFFu8, 0xFEu8, 13u8, 10u8,
+    ]
+    expect_v1_err(bad_utf8, .InvalidUtf8)
+}
+
+test "v1_strict_validation_errors_and_leading_zeros" {
+    // Leading zeros in IPv4 octets
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 255.0255.255.255 255.255.255.255 65535 65535\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 01.2.3.4 5.6.7.8 80 443\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.00.7.8 80 443\r\n").view_of(), .InvalidDestinationAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 255.255.255.255 256.255.255.255 65535 65535\r\n").view_of(), .InvalidDestinationAddress)
+
+    // Leading zeros & overflow in ports
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 127.0.0.1 127.0.0.1 05535 65535\r\n").view_of(), .InvalidSourcePort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 127.0.0.1 127.0.0.1 65535 05535\r\n").view_of(), .InvalidDestinationPort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 127.0.0.1 127.0.0.1 00 443\r\n").view_of(), .InvalidSourcePort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 127.0.0.1 127.0.0.1 65536 443\r\n").view_of(), .InvalidSourcePort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 127.0.0.1 127.0.0.1 443 65536\r\n").view_of(), .InvalidDestinationPort)
+
+    // Invalid IPv6 (non-hex, 5-digit group, double ::, :::, 8 explicit groups with ::)
+    expect_v1_err(std.bytes.of_str("PROXY TCP6 ffff:gggg::1 ::1 80 443\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP6 ::1 ffff:ffff:0ffff:ffff:ffff:ffff:ffff:ffff 80 443\r\n").view_of(), .InvalidDestinationAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP6 ffff::ffff::ffff ::1 80 443\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP6 :::1 ::1 80 443\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP6 1:2:3:4:5:6:7::8 ::1 80 443\r\n").view_of(), .InvalidSourceAddress)
+
+    // Whitespace, case sensitivity, suffix
+    expect_v1_err(std.bytes.of_str("proxy UNKNOWN\r\n").view_of(), .InvalidPrefix)
+    expect_v1_err(std.bytes.of_str("PROX\r\n").view_of(), .InvalidPrefix)
+    expect_v1_err(std.bytes.of_str("\r\n").view_of(), .InvalidPrefix)
+    expect_v1_err(std.bytes.of_str("PRAX").view_of(), .InvalidPrefix)
+    expect_v1_err(std.bytes.of_str("abc\r").view_of(), .InvalidPrefix)
+    expect_v1_err(std.bytes.of_str("PROXY tcp4\r\n").view_of(), .InvalidProtocol { raw: 116u8 })
+    expect_v1_err(std.bytes.of_str("PROXY UNKN\r\n").view_of(), .InvalidProtocol { raw: 85u8 })
+    expect_v1_err(std.bytes.of_str("PROXY \r\n").view_of(), .InvalidProtocol { raw: 13u8 })
+    expect_v1_err(std.bytes.of_str("PROXY  TCP4 1.2.3.4 5.6.7.8 80 443\r\n").view_of(), .InvalidProtocol { raw: 32u8 })
+    expect_v1_err(std.bytes.of_str("PROXY TCP4  1.2.3.4 5.6.7.8 80 443\r\n").view_of(), .InvalidSourceAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4  5.6.7.8 80 443\r\n").view_of(), .InvalidDestinationAddress)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.6.7.8  80 443\r\n").view_of(), .InvalidSourcePort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.6.7.8 80  443\r\n").view_of(), .InvalidDestinationPort)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.6.7.8 80 443 \r\n").view_of(), .InvalidSuffix)
+    expect_v1_err(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.6.7.8 80 443\r\t").view_of(), .InvalidSuffix)
+}
+
+test "v1_streaming_incomplete_vs_complete_vs_error_status" {
+    expect_v1_incomplete([])
+    expect_v1_incomplete(std.bytes.of_str("PROX").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY ").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY UNKN").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY TC").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY TCP4 127.0.0.1 192.168.1.1 80 443").view_of())
+    expect_v1_incomplete(std.bytes.of_str("PROXY TCP4 127.0.0.1 192.168.1.1 80 443\r").view_of())
+
+    let s_inc: ParseStatus<V1Header> = parse_v1_status(std.bytes.of_str("PROXY TCP4 1.2.3.4 5.6.7.8 80 443\r").view_of())
+    assert s_inc == .Incomplete { needed: 1u64 }
+
+    let s_err: ParseStatus<V1Header> = parse_v1_status(std.bytes.of_str("HTTP/1.1 200 OK\r\n").view_of())
+    assert s_err == .Error(.InvalidPrefix)
+
+    let line: Vec<u8> = std.bytes.of_str("PROXY TCP4 10.0.0.1 10.0.0.2 54321 443\r\n")
+    let s_ok: ParseStatus<V1Header> = parse_v1_status(line.view_of())
+    assert s_ok is .Complete { consumed: 40u64, .. }
+}
+
+test "v1_canonical_encoder_roundtrip" {
+    let u_str: str = encode_v1_str(.Unknown)
+    assert u_str == "PROXY UNKNOWN\r\n"
+
+    let v4_addr: V1Addresses = .Tcp4(Ipv4Pair.new(
+        Ipv4Addr.new(127u8, 0u8, 1u8, 2u8),
+        Ipv4Addr.new(192u8, 168u8, 1u8, 101u8),
+        80u16,
+        443u16,
+    ))
+    let v4_str: str = encode_v1_str(v4_addr)
+    assert v4_str == "PROXY TCP4 127.0.1.2 192.168.1.101 80 443\r\n"
+    let v4_bytes: Vec<u8> = encode_v1(v4_addr)
+    let p4: V1Header = parse_v1(v4_bytes.view_of())?
+    assert p4.addresses == v4_addr && p4.consumed == v4_bytes.len()
+
+    // RFC 5952 canonical IPv6 compression
+    let v6_addr: V1Addresses = .Tcp6(Ipv6Pair.new(
+        Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]),
+        Ipv6Addr.localhost(),
+        51234u16,
+        443u16,
+    ))
+    let v6_str: str = encode_v1_str(v6_addr)
+    assert v6_str == "PROXY TCP6 2001:db8::1 ::1 51234 443\r\n"
+    let p6: V1Header = parse_v1(std.bytes.of_str(v6_str).view_of())?
+    assert p6.addresses == v6_addr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v1_zero_alloc_parse_sum(v4_raw: [u8], v6_raw: [u8], unk_raw: [u8]) -> u64 fails { ProxyError } {
+    let h4: V1Header = parse_v1(v4_raw)?
+    let h6: V1Header = parse_v1(v6_raw)?
+    let hu: V1Header = parse_v1(unk_raw)?
+    h4.consumed + h6.consumed + hu.consumed
+}
+
+test "v1_zero_heap_allocs_budget" {
+    let v4_raw: Vec<u8> = encode_v1(.Tcp4(Ipv4Pair.new(
+        Ipv4Addr.new(198u8, 51u8, 100u8, 7u8),
+        Ipv4Addr.new(203u8, 0u8, 113u8, 9u8),
+        44100u16,
+        443u16,
+    )))
+    let v6_raw: Vec<u8> = encode_v1(.Tcp6(Ipv6Pair.new(
+        Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0xCAFEu16]),
+        Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]),
+        60000u16,
+        8443u16,
+    )))
+    let unk_raw: Vec<u8> = encode_v1(.Unknown)
+    let sum: u64 = v1_zero_alloc_parse_sum(v4_raw.view_of(), v6_raw.view_of(), unk_raw.view_of())?
+    assert sum == v4_raw.len() + v6_raw.len() + unk_raw.len()
+}
+
+test "addr_ipv4_ipv6_rfc4291_rfc5952_edge_cases" {
+    // Uppercase hex IPv6 and leading zeros inside 4-digit hex groups are valid per RFC 4291
+    let upper: Option<Ipv6Addr> = parse_ipv6_bytes(std.bytes.of_str("2001:0DB8:0000:0000:0000:0000:0000:0001").view_of())
+    assert upper == .Some(Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]))
+    // RFC 5952 tie-breaking: leftmost zero run wins; single zero group is NOT compressed
+    let tie: Ipv6Addr = Ipv6Addr.from_segments([0x2001u16, 0u16, 0u16, 1u16, 0u16, 0u16, 2u16, 3u16])
+    assert tie.to_str() == "2001::1:0:0:2:3"
+    let single_zero: Ipv6Addr = Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 1u16, 2u16, 3u16, 4u16, 5u16])
+    assert single_zero.to_str() == "2001:db8:0:1:2:3:4:5"
+    assert Ipv6Addr.unspecified().to_str() == "::"
+    assert Ipv6Addr.localhost().to_str() == "::1"
+
+    // Full 6-group + IPv4 embedded address
+    assert parse_ipv6_bytes(std.bytes.of_str("0:0:0:0:0:ffff:192.0.2.128").view_of())
+        == .Some(Ipv6Addr.from_segments([0u16, 0u16, 0u16, 0u16, 0u16, 0xFFFFu16, 0xC000u16, 0x0280u16]))
+    // Reject trailing/leading single colon, 9 groups, 8 groups with ::, malformed embedded IPv4
+    assert parse_ipv6_bytes(std.bytes.of_str(":1::2").view_of()) is .None
+    assert parse_ipv6_bytes(std.bytes.of_str("1::2:").view_of()) is .None
+    assert parse_ipv6_bytes(std.bytes.of_str("1:2:3:4:5:6:7:8:9").view_of()) is .None
+    assert parse_ipv6_bytes(std.bytes.of_str("1:2:3:4:5:6:7:8::").view_of()) is .None
+    assert parse_ipv6_bytes(std.bytes.of_str("1::2:3:4:5:6:7:8").view_of()) is .None
+    assert parse_ipv6_bytes(std.bytes.of_str("::ffff:192.0.2.256").view_of()) is .None
+    assert parse_ipv4_bytes(std.bytes.of_str("1.2.3").view_of()) is .None
+    assert parse_ipv4_bytes(std.bytes.of_str("1.2.3.4.5").view_of()) is .None
+    assert Ipv4Addr.from_u32(Ipv4Addr.new(10u8, 20u8, 30u8, 40u8).to_u32()) == Ipv4Addr.new(10u8, 20u8, 30u8, 40u8)
+}

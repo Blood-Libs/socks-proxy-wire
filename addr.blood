@@ -1,0 +1,682 @@
+/// Zero-allocation network address primitives (`Ipv4Addr`, `Ipv6Addr`, `Ipv4Pair`, `Ipv6Pair`,
+/// `ByteSpan`) and strict RFC 4291 / RFC 5952 / HAProxy text parsers and formatters.
+namespace socks_proxy_wire
+
+// ---------------------------------------------------------------------------
+// ByteSpan (zero-copy sub-range into an input buffer)
+// ---------------------------------------------------------------------------
+
+/// Offset and byte length referencing a sub-slice inside a caller-owned `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Create an empty span at offset `0`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+/// Exclusive end offset (`start + len`).
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+/// True iff `len == 0`.
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+/// Borrow the referenced bytes from `src`.
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, src: [u8]) -> [u8] {
+    src[s.start..s.start + s.len]
+}
+
+// ---------------------------------------------------------------------------
+// Ipv4Addr
+// ---------------------------------------------------------------------------
+
+/// Four-octet IPv4 address (`@derive(Copy, Eq, Show)`).
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub a: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+}
+
+/// Construct an IPv4 address from four octets.
+@inline(always)
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr { a, b, c, d }
+}
+
+/// Construct `0.0.0.0`.
+@inline(always)
+pub fn Ipv4Addr.unspecified() -> Ipv4Addr {
+    Ipv4Addr { a: 0u8, b: 0u8, c: 0u8, d: 0u8 }
+}
+
+/// Construct `127.0.0.1`.
+@inline(always)
+pub fn Ipv4Addr.localhost() -> Ipv4Addr {
+    Ipv4Addr { a: 127u8, b: 0u8, c: 0u8, d: 1u8 }
+}
+
+/// Construct an IPv4 address from a 4-byte slice at offset `at`.
+@inline(always)
+pub fn Ipv4Addr.from_slice_at(src: [u8], at: u64) -> Ipv4Addr {
+    Ipv4Addr {
+        a: src[at],
+        b: src[at + 1u64],
+        c: src[at + 2u64],
+        d: src[at + 3u64],
+    }
+}
+
+/// Construct an IPv4 address from a 4-byte array.
+@inline(always)
+pub fn Ipv4Addr.from_octets(octets: [u8; 4]) -> Ipv4Addr {
+    Ipv4Addr { a: octets[0u64], b: octets[1u64], c: octets[2u64], d: octets[3u64] }
+}
+
+/// Return the four octets in network byte order.
+@inline(always)
+pub fn Ipv4Addr.octets(ip: Ipv4Addr) -> [u8; 4] {
+    [ip.a, ip.b, ip.c, ip.d]
+}
+
+/// Convert an IPv4 address to a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Addr.to_u32(ip: Ipv4Addr) -> u32 {
+    (ip.a.to_u32() << 24u32)
+        | (ip.b.to_u32() << 16u32)
+        | (ip.c.to_u32() << 8u32)
+        | ip.d.to_u32()
+}
+
+/// Construct an IPv4 address from a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Addr.from_u32(v: u32) -> Ipv4Addr {
+    Ipv4Addr {
+        a: ((v >> 24u32) & 0xFFu32).to_u8(),
+        b: ((v >> 16u32) & 0xFFu32).to_u8(),
+        c: ((v >> 8u32) & 0xFFu32).to_u8(),
+        d: (v & 0xFFu32).to_u8(),
+    }
+}
+
+/// True iff this address is the SOCKS4a unresolved-domain sentinel `0.0.0.x` (`x != 0`).
+@inline(always)
+pub fn Ipv4Addr.is_socks4a_sentinel(ip: Ipv4Addr) -> bool {
+    ip.a == 0u8 && ip.b == 0u8 && ip.c == 0u8 && ip.d != 0u8
+}
+
+/// Append the 4 wire octets to `out`.
+@inline(always)
+pub fn Ipv4Addr.write_bytes(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    out.push_byte(ip.a)
+    out.push_byte(ip.b)
+    out.push_byte(ip.c)
+    out.push_byte(ip.d)
+}
+
+/// Write a decimal `u8` (`0..=255`) into `out` without leading zeros.
+@inline(always)
+priv fn write_dec_u8(v: u8, mut out: std.bytes.Bytes) {
+    if v >= 100u8 {
+        let hundreds: u8 = v / 100u8
+        let rem: u8 = v - hundreds * 100u8
+        let tens: u8 = rem / 10u8
+        let ones: u8 = rem - tens * 10u8
+        out.push_byte(48u8 + hundreds)
+        out.push_byte(48u8 + tens)
+        out.push_byte(48u8 + ones)
+    } else if v >= 10u8 {
+        let tens: u8 = v / 10u8
+        let ones: u8 = v - tens * 10u8
+        out.push_byte(48u8 + tens)
+        out.push_byte(48u8 + ones)
+    } else {
+        out.push_byte(48u8 + v)
+    }
+}
+
+/// Write a decimal `u16` (`0..=65535`) into `out` without leading zeros.
+@inline
+pub fn write_dec_u16(v: u16, mut out: std.bytes.Bytes) {
+    if v == 0u16 {
+        out.push_byte(48u8)
+        return
+    }
+    let buf: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let n: u64 = 0u64
+    let cur: u16 = v
+    while cur > 0u16 {
+        let q: u16 = cur / 10u16
+        let r: u16 = cur - q * 10u16
+        buf[n] = (48u16 + r).to_u8()
+        n += 1u64
+        cur = q
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+/// Append canonical dotted-decimal text (`a.b.c.d`) to `out`.
+@inline
+pub fn Ipv4Addr.write_text(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    write_dec_u8(ip.a, mut out)
+    out.push_byte(46u8)
+    write_dec_u8(ip.b, mut out)
+    out.push_byte(46u8)
+    write_dec_u8(ip.c, mut out)
+    out.push_byte(46u8)
+    write_dec_u8(ip.d, mut out)
+}
+
+/// Format as canonical dotted-decimal text (e.g. `"192.168.1.1"`).
+pub fn Ipv4Addr.to_str(ip: Ipv4Addr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    ip.write_text(mut out)
+    out.into_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Ipv6Addr
+// ---------------------------------------------------------------------------
+
+/// 128-bit IPv6 address stored as two big-endian `u64` words (`hi` = bytes `0..8`, `lo` = bytes `8..16`).
+@derive(Copy, Eq, Show)
+pub struct Ipv6Addr {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Construct `::` (all-zero IPv6 address).
+@inline(always)
+pub fn Ipv6Addr.unspecified() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 0u64 }
+}
+
+/// Construct `::1` (IPv6 loopback).
+@inline(always)
+pub fn Ipv6Addr.localhost() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 1u64 }
+}
+
+/// Construct an IPv6 address from two big-endian 64-bit words.
+@inline(always)
+pub fn Ipv6Addr.from_words(hi: u64, lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi, lo }
+}
+
+/// Construct an IPv6 address from 8 16-bit big-endian segments.
+@inline(always)
+pub fn Ipv6Addr.from_segments(s: [u16; 8]) -> Ipv6Addr {
+    let hi: u64 = (s[0u64].to_u64() << 48u64)
+        | (s[1u64].to_u64() << 32u64)
+        | (s[2u64].to_u64() << 16u64)
+        | s[3u64].to_u64()
+    let lo: u64 = (s[4u64].to_u64() << 48u64)
+        | (s[5u64].to_u64() << 32u64)
+        | (s[6u64].to_u64() << 16u64)
+        | s[7u64].to_u64()
+    Ipv6Addr { hi, lo }
+}
+
+/// Construct an IPv6 address from 16 raw bytes at offset `at` in `src`.
+@inline(always)
+pub fn Ipv6Addr.from_slice_at(src: [u8], at: u64) -> Ipv6Addr {
+    let hi: u64 = std.bytes.load_u64_le(src, at).swap_bytes()
+    let lo: u64 = std.bytes.load_u64_le(src, at + 8u64).swap_bytes()
+    Ipv6Addr { hi, lo }
+}
+
+/// Construct an IPv6 address from 16 raw network-order bytes.
+@inline(always)
+pub fn Ipv6Addr.from_octets(b: [u8; 16]) -> Ipv6Addr {
+    Ipv6Addr.from_slice_at(b, 0u64)
+}
+
+/// Extract the 8 16-bit segments in network order.
+@inline(always)
+pub fn Ipv6Addr.segments(ip: Ipv6Addr) -> [u16; 8] {
+    [
+        ((ip.hi >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.hi & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.lo & 0xFFFFu64).to_u16(),
+    ]
+}
+
+/// Extract the 16 raw octets in network byte order.
+@inline(always)
+pub fn Ipv6Addr.octets(ip: Ipv6Addr) -> [u8; 16] {
+    [
+        ((ip.hi >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 8u64) & 0xFFu64).to_u8(),
+        (ip.hi & 0xFFu64).to_u8(),
+        ((ip.lo >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 8u64) & 0xFFu64).to_u8(),
+        (ip.lo & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Append the 16 wire octets in network byte order to `out`.
+@inline(always)
+pub fn Ipv6Addr.write_bytes(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    out.push_u64_be(ip.hi)
+    out.push_u64_be(ip.lo)
+}
+
+@inline(always)
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+@inline
+priv fn write_hex_u16(v: u16, mut out: std.bytes.Bytes) {
+    if v == 0u16 {
+        out.push_byte(48u8)
+        return
+    }
+    let started: bool = false
+    let n3: u8 = ((v >> 12u16) & 0xFu16).to_u8()
+    if n3 != 0u8 {
+        out.push_byte(hex_digit_lower(n3))
+        started = true
+    }
+    let n2: u8 = ((v >> 8u16) & 0xFu16).to_u8()
+    if started || n2 != 0u8 {
+        out.push_byte(hex_digit_lower(n2))
+        started = true
+    }
+    let n1: u8 = ((v >> 4u16) & 0xFu16).to_u8()
+    if started || n1 != 0u8 {
+        out.push_byte(hex_digit_lower(n1))
+    }
+    let n0: u8 = (v & 0xFu16).to_u8()
+    out.push_byte(hex_digit_lower(n0))
+}
+
+/// Append canonical RFC 5952 IPv6 text (longest `>= 2` zero run compressed with `::`,
+/// lowercase hex without leading zeros per group) to `out`.
+pub fn Ipv6Addr.write_text(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    let segs: [u16; 8] = ip.segments()
+    // Find longest run of >= 2 consecutive zero segments (leftmost wins ties).
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = i
+            }
+            cur_len += 1u64
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0u64
+        }
+        i += 1u64
+    }
+    if best_len < 2u64 {
+        best_start = 8u64
+        best_len = 0u64
+    }
+
+    let j: u64 = 0u64
+    while j < 8u64 {
+        if best_len >= 2u64 && j == best_start {
+            out.push_byte(58u8)
+            out.push_byte(58u8)
+            j += best_len
+            continue
+        }
+        if j > 0u64 && !(best_len >= 2u64 && j == best_start + best_len) {
+            out.push_byte(58u8)
+        }
+        write_hex_u16(segs[j], mut out)
+        j += 1u64
+    }
+}
+
+/// Format as canonical RFC 5952 IPv6 text (e.g. `"::1"`, `"2001:db8::1"`).
+pub fn Ipv6Addr.to_str(ip: Ipv6Addr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    ip.write_text(mut out)
+    out.into_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint pairs (v1 & v2 shared models)
+// ---------------------------------------------------------------------------
+
+/// Source and destination IPv4 addresses and ports.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Pair {
+    pub src_ip: Ipv4Addr
+    pub dst_ip: Ipv4Addr
+    pub src_port: u16
+    pub dst_port: u16
+}
+
+/// Construct an `Ipv4Pair`.
+@inline(always)
+pub fn Ipv4Pair.new(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> Ipv4Pair {
+    Ipv4Pair { src_ip, dst_ip, src_port, dst_port }
+}
+
+/// Source and destination IPv6 addresses and ports.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Pair {
+    pub src_ip: Ipv6Addr
+    pub dst_ip: Ipv6Addr
+    pub src_port: u16
+    pub dst_port: u16
+}
+
+/// Construct an `Ipv6Pair`.
+@inline(always)
+pub fn Ipv6Pair.new(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> Ipv6Pair {
+    Ipv6Pair { src_ip, dst_ip, src_port, dst_port }
+}
+
+// ---------------------------------------------------------------------------
+// Strict zero-allocation ASCII parsers (IPv4, IPv6, TCP port)
+// ---------------------------------------------------------------------------
+
+/// Parse a strict decimal TCP/UDP port (`0..=65535`) with no leading zeros (`"0"` allowed,
+/// `"00"` or `"080"` rejected). Zero allocations.
+@inline
+pub fn parse_port_bytes(b: [u8]) -> Option<u16> {
+    let n: u64 = b.len()
+    if n == 0u64 || n > 5u64 {
+        return .None
+    }
+    let first: u8 = b[0u64]
+    if first < 48u8 || first > 57u8 {
+        return .None
+    }
+    if first == 48u8 && n > 1u64 {
+        return .None
+    }
+    let val: u32 = (first - 48u8).to_u32()
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        val = val * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    if val > 65535u32 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+/// Parse a strict dotted-decimal IPv4 address (`a.b.c.d`) rejecting leading zeros (`01`, `00`),
+/// values `> 255`, extra dots, or non-ASCII digits. Zero allocations.
+@inline
+pub fn parse_ipv4_bytes(b: [u8]) -> Option<Ipv4Addr> {
+    let n: u64 = b.len()
+    if n < 7u64 || n > 15u64 {
+        return .None
+    }
+    let octets: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let pos: u64 = 0u64
+    let part: u64 = 0u64
+    while part < 4u64 {
+        if pos >= n {
+            return .None
+        }
+        let d0: u8 = b[pos]
+        if d0 < 48u8 || d0 > 57u8 {
+            return .None
+        }
+        let val: u16 = (d0 - 48u8).to_u16()
+        let digits: u64 = 1u64
+        pos += 1u64
+        while pos < n {
+            let c: u8 = b[pos]
+            if c == 46u8 {
+                break
+            }
+            if c < 48u8 || c > 57u8 {
+                return .None
+            }
+            if d0 == 48u8 {
+                // Reject leading zero such as "00" or "01"
+                return .None
+            }
+            digits += 1u64
+            if digits > 3u64 {
+                return .None
+            }
+            val = val * 10u16 + (c - 48u8).to_u16()
+            pos += 1u64
+        }
+        if val > 255u16 {
+            return .None
+        }
+        octets[part] = val.to_u8()
+        if part < 3u64 {
+            if pos >= n || b[pos] != 46u8 {
+                return .None
+            }
+            pos += 1u64
+        } else {
+            if pos != n {
+                return .None
+            }
+        }
+        part += 1u64
+    }
+    .Some(Ipv4Addr { a: octets[0u64], b: octets[1u64], c: octets[2u64], d: octets[3u64] })
+}
+
+@inline(always)
+priv fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i32()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// Parse a strict RFC 4291 IPv6 address supporting full 8-group notation, `::` zero compression
+/// (matching Rust `std::net::Ipv6Addr::from_str`), and IPv4-embedded suffixes (`::ffff:192.0.2.1`).
+/// Rejects groups with `> 4` hex digits (e.g. `0ffff`), multiple `::`, `:::`, lone leading/trailing `:`,
+/// or `::` with 8 explicit groups. Zero allocations.
+pub fn parse_ipv6_bytes(b: [u8]) -> Option<Ipv6Addr> {
+    let n: u64 = b.len()
+    if n < 2u64 || n > 45u64 {
+        return .None
+    }
+    let head: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let tail: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let head_len: u64 = 0u64
+    let tail_len: u64 = 0u64
+    let seen_compress: bool = false
+    let pos: u64 = 0u64
+
+    // Handle leading "::" (lone leading ":" is invalid)
+    if b[0u64] == 58u8 {
+        if b[1u64] != 58u8 {
+            return .None
+        }
+        seen_compress = true
+        pos = 2u64
+        if pos == n {
+            return .Some(Ipv6Addr.unspecified())
+        }
+        // ":::" is invalid
+        if b[pos] == 58u8 {
+            return .None
+        }
+    }
+
+    while pos < n {
+        // Check if remaining suffix is an embedded IPv4 address (contains '.')
+        let seg_start: u64 = pos
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        let saw_dot: bool = false
+
+        while pos < n {
+            let c: u8 = b[pos]
+            if c == 58u8 {
+                break
+            }
+            if c == 46u8 {
+                saw_dot = true
+                break
+            }
+            let hv: i32 = hex_val(c)
+            if hv < 0i32 {
+                return .None
+            }
+            digits += 1u64
+            if digits > 4u64 {
+                return .None
+            }
+            val = (val << 4u32) | hv.to_u32()
+            pos += 1u64
+        }
+
+        if saw_dot {
+            let .Some(v4) = parse_ipv4_bytes(b[seg_start..n]) else { return .None }
+            let g0: u16 = (v4.a.to_u16() << 8u16) | v4.b.to_u16()
+            let g1: u16 = (v4.c.to_u16() << 8u16) | v4.d.to_u16()
+            if seen_compress {
+                if head_len + tail_len + 2u64 > 7u64 {
+                    return .None
+                }
+                tail[tail_len] = g0
+                tail[tail_len + 1u64] = g1
+                tail_len += 2u64
+            } else {
+                if head_len != 6u64 {
+                    return .None
+                }
+                head[6u64] = g0
+                head[7u64] = g1
+                head_len = 8u64
+            }
+            pos = n
+            break
+        }
+
+        if digits == 0u64 {
+            return .None
+        }
+
+        if seen_compress {
+            if head_len + tail_len >= 7u64 {
+                return .None
+            }
+            tail[tail_len] = val.to_u16()
+            tail_len += 1u64
+        } else {
+            if head_len >= 8u64 {
+                return .None
+            }
+            head[head_len] = val.to_u16()
+            head_len += 1u64
+        }
+
+        if pos == n {
+            break
+        }
+
+        // Current byte is ':'
+        pos += 1u64
+        if pos == n {
+            // Trailing single ':' is invalid
+            return .None
+        }
+        if b[pos] == 58u8 {
+            if seen_compress {
+                // Second "::" is invalid
+                return .None
+            }
+            seen_compress = true
+            pos += 1u64
+            if pos == n {
+                // Trailing "::" (e.g. "ffff::")
+                break
+            }
+            if b[pos] == 58u8 {
+                // ":::" is invalid
+                return .None
+            }
+        }
+    }
+
+    if seen_compress {
+        // "::" must compress at least one 16-bit group (matching RFC 4291 / Rust std)
+        if head_len + tail_len >= 8u64 {
+            return .None
+        }
+        let full: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        let i: u64 = 0u64
+        while i < head_len {
+            full[i] = head[i]
+            i += 1u64
+        }
+        let tail_start: u64 = 8u64 - tail_len
+        let j: u64 = 0u64
+        while j < tail_len {
+            full[tail_start + j] = tail[j]
+            j += 1u64
+        }
+        .Some(Ipv6Addr.from_segments(full))
+    } else {
+        if head_len != 8u64 {
+            return .None
+        }
+        .Some(Ipv6Addr.from_segments(head))
+    }
+}

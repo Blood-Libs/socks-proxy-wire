@@ -1,0 +1,731 @@
+/// SOCKS5 wire protocol (RFC 1928 + RFC 1929 Username/Password Auth + UDP Relay)
+/// zero-allocation parsers and single-pass encoders.
+///
+/// Covers:
+/// - `MethodSelectionRequest` & `MethodSelectionReply` (RFC 1928 §3)
+/// - `UsernamePasswordRequest` & `UsernamePasswordReply` (RFC 1929 §2)
+/// - Zero-copy `Socks5Address` (`IPv4 0x01`, `DomainName 0x03`, `IPv6 0x04`)
+/// - `Socks5Request` (`CONNECT`, `BIND`, `UDP ASSOCIATE`) & `Socks5Reply` (`REP 0x00..=0x08`)
+/// - `Socks5UdpHeader` (`RSV=0x0000`, `FRAG`, `ATYP`, `DST.ADDR`, `DST.PORT`, zero-copy `payload`)
+namespace socks_proxy_wire
+
+// ---------------------------------------------------------------------------
+// SOCKS5 wire constants (RFC 1928 & RFC 1929)
+// ---------------------------------------------------------------------------
+
+/// SOCKS5 protocol version byte (`0x05`).
+pub const SOCKS5_VERSION: u8 = 0x05u8
+
+/// RFC 1929 Username/Password subnegotiation version byte (`0x01`).
+pub const SOCKS5_USERPASS_VERSION: u8 = 0x01u8
+
+/// SOCKS5 `ATYP` wire tags.
+pub const SOCKS5_ATYP_IPV4: u8 = 0x01u8
+pub const SOCKS5_ATYP_DOMAIN: u8 = 0x03u8
+pub const SOCKS5_ATYP_IPV6: u8 = 0x04u8
+
+// ---------------------------------------------------------------------------
+// RFC 1928 §3: Method Selection
+// ---------------------------------------------------------------------------
+
+/// SOCKS5 authentication method identifier (RFC 1928 §3).
+@derive(Copy, Eq, Show)
+pub enum Socks5AuthMethod {
+    /// `0x00`: NO AUTHENTICATION REQUIRED
+    NoAuth
+    /// `0x01`: GSSAPI
+    GssApi
+    /// `0x02`: USERNAME/PASSWORD (RFC 1929)
+    UsernamePassword
+    /// `0xFF`: NO ACCEPTABLE METHODS
+    NoAcceptable
+    /// Any other IANA-assigned or private (`0x80..=0xFE`) method code.
+    Other(u8)
+}
+
+/// Convert `Socks5AuthMethod` to its wire byte.
+@inline(always)
+pub fn Socks5AuthMethod.to_u8(m: Socks5AuthMethod) -> u8 {
+    match m {
+        .NoAuth => 0x00u8,
+        .GssApi => 0x01u8,
+        .UsernamePassword => 0x02u8,
+        .NoAcceptable => 0xFFu8,
+        .Other(b) => b,
+    }
+}
+
+/// Convert a wire byte to `Socks5AuthMethod`.
+@inline(always)
+pub fn Socks5AuthMethod.from_u8(raw: u8) -> Socks5AuthMethod {
+    match raw {
+        0x00u8 => .NoAuth,
+        0x01u8 => .GssApi,
+        0x02u8 => .UsernamePassword,
+        0xFFu8 => .NoAcceptable,
+        _ => .Other(raw),
+    }
+}
+
+/// Zero-copy SOCKS5 client greeting (`VER=5`, `NMETHODS`, `METHODS`).
+@derive(Copy)
+pub struct MethodSelectionRequest {
+    pub methods: [u8]
+    pub consumed: u64
+}
+
+/// Number of offered authentication methods (`1..=255`).
+@inline(always)
+pub fn MethodSelectionRequest.len(r: MethodSelectionRequest) -> u64 {
+    r.methods.len()
+}
+
+/// Return the `i`-th offered `Socks5AuthMethod`.
+@inline(always)
+pub fn MethodSelectionRequest.method_at(r: MethodSelectionRequest, i: u64) -> Socks5AuthMethod {
+    Socks5AuthMethod.from_u8(r.methods[i])
+}
+
+/// True iff the client offered `method`.
+@inline
+pub fn MethodSelectionRequest.has_method(r: MethodSelectionRequest, method: Socks5AuthMethod) -> bool {
+    let want: u8 = method.to_u8()
+    let i: u64 = 0u64
+    while i < r.methods.len() {
+        if r.methods[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// SOCKS5 server method selection reply (`VER=5`, `METHOD`).
+@derive(Copy, Eq, Show)
+pub struct MethodSelectionReply {
+    pub method: Socks5AuthMethod
+}
+
+/// Parse a SOCKS5 `MethodSelectionRequest` with zero heap allocations.
+pub fn parse_method_selection_request(input: [u8]) -> MethodSelectionRequest fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 3u64 }
+    }
+    if input[0u64] != SOCKS5_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 2u64 }
+    }
+    let nmethods: u64 = input[1u64].to_u64()
+    if nmethods == 0u64 {
+        fail .EmptyMethods
+    }
+    let total: u64 = 2u64 + nmethods
+    if n < total {
+        fail .Incomplete { needed: total - n }
+    }
+    MethodSelectionRequest {
+        methods: input[2u64..total],
+        consumed: total,
+    }
+}
+
+/// Parse a 2-byte SOCKS5 `MethodSelectionReply` with zero heap allocations.
+pub fn parse_method_selection_reply(input: [u8]) -> MethodSelectionReply fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 2u64 }
+    }
+    if input[0u64] != SOCKS5_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 1u64 }
+    }
+    MethodSelectionReply { method: Socks5AuthMethod.from_u8(input[1u64]) }
+}
+
+/// Encode a SOCKS5 `MethodSelectionRequest` into `out`.
+pub fn encode_method_selection_request_into(
+    methods: [Socks5AuthMethod],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    if methods.len() == 0u64 {
+        fail .EmptyMethods
+    }
+    if methods.len() > 255u64 {
+        fail .InvalidFieldLength { len: methods.len() }
+    }
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(methods.len().to_u8())
+    let i: u64 = 0u64
+    while i < methods.len() {
+        out.push_byte(methods[i].to_u8())
+        i += 1u64
+    }
+    out.len() - start
+}
+
+/// Encode a SOCKS5 `MethodSelectionRequest` into a `Vec<u8>`.
+pub fn encode_method_selection_request(methods: [Socks5AuthMethod]) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + methods.len())
+    let _ = encode_method_selection_request_into(methods, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a 2-byte SOCKS5 `MethodSelectionReply` into `out`.
+pub fn encode_method_selection_reply_into(
+    reply: MethodSelectionReply,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(reply.method.to_u8())
+    out.len() - start
+}
+
+/// Encode a 2-byte SOCKS5 `MethodSelectionReply` into a `Vec<u8>`.
+pub fn encode_method_selection_reply(reply: MethodSelectionReply) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    let _ = encode_method_selection_reply_into(reply, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1929: Username / Password Subnegotiation
+// ---------------------------------------------------------------------------
+
+/// Zero-copy RFC 1929 client authentication request (`VER=1`, `ULEN`, `UNAME`, `PLEN`, `PASSWD`).
+@derive(Copy)
+pub struct UsernamePasswordRequest {
+    pub username: [u8]
+    pub password: [u8]
+    pub consumed: u64
+}
+
+/// RFC 1929 server authentication reply (`VER=1`, `STATUS`; `0` = success).
+@derive(Copy, Eq, Show)
+pub struct UsernamePasswordReply {
+    pub status: u8
+}
+
+/// True iff RFC 1929 authentication succeeded (`status == 0x00`).
+@inline(always)
+pub fn UsernamePasswordReply.is_success(r: UsernamePasswordReply) -> bool {
+    r.status == 0u8
+}
+
+/// Parse an RFC 1929 `UsernamePasswordRequest` with zero heap allocations.
+pub fn parse_username_password_request(input: [u8]) -> UsernamePasswordRequest fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 3u64 }
+    }
+    if input[0u64] != SOCKS5_USERPASS_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 2u64 }
+    }
+    let ulen: u64 = input[1u64].to_u64()
+    let plen_off: u64 = 2u64 + ulen
+    if n < plen_off + 1u64 {
+        fail .Incomplete { needed: (plen_off + 1u64) - n }
+    }
+    let plen: u64 = input[plen_off].to_u64()
+    let total: u64 = plen_off + 1u64 + plen
+    if n < total {
+        fail .Incomplete { needed: total - n }
+    }
+    UsernamePasswordRequest {
+        username: input[2u64..plen_off],
+        password: input[plen_off + 1u64..total],
+        consumed: total,
+    }
+}
+
+/// Parse a 2-byte RFC 1929 `UsernamePasswordReply` with zero heap allocations.
+pub fn parse_username_password_reply(input: [u8]) -> UsernamePasswordReply fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 2u64 }
+    }
+    if input[0u64] != SOCKS5_USERPASS_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 1u64 }
+    }
+    UsernamePasswordReply { status: input[1u64] }
+}
+
+/// Encode an RFC 1929 `UsernamePasswordRequest` into `out`.
+pub fn encode_username_password_request_into(
+    username: [u8],
+    password: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    if username.len() > 255u64 {
+        fail .InvalidFieldLength { len: username.len() }
+    }
+    if password.len() > 255u64 {
+        fail .InvalidFieldLength { len: password.len() }
+    }
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_USERPASS_VERSION)
+    out.push_byte(username.len().to_u8())
+    out.push_bytes(username)
+    out.push_byte(password.len().to_u8())
+    out.push_bytes(password)
+    out.len() - start
+}
+
+/// Encode an RFC 1929 `UsernamePasswordRequest` into a `Vec<u8>`.
+pub fn encode_username_password_request(
+    username: [u8],
+    password: [u8],
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64 + username.len() + password.len())
+    let _ = encode_username_password_request_into(username, password, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a 2-byte RFC 1929 `UsernamePasswordReply` into `out`.
+pub fn encode_username_password_reply_into(
+    reply: UsernamePasswordReply,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_USERPASS_VERSION)
+    out.push_byte(reply.status)
+    out.len() - start
+}
+
+/// Encode a 2-byte RFC 1929 `UsernamePasswordReply` into a `Vec<u8>`.
+pub fn encode_username_password_reply(reply: UsernamePasswordReply) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    let _ = encode_username_password_reply_into(reply, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1928 §5: Addressing (zero-copy @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-copy SOCKS5 address (`ATYP 0x01` IPv4, `0x03` DomainName, `0x04` IPv6).
+@derive(Copy)
+pub enum Socks5Address {
+    Ipv4(Ipv4Addr)
+    Domain([u8])
+    Ipv6(Ipv6Addr)
+}
+
+/// Wire `ATYP` tag byte (`0x01`, `0x03`, or `0x04`).
+@inline(always)
+pub fn Socks5Address.atyp(addr: Socks5Address) -> u8 {
+    match addr {
+        .Ipv4(_) => SOCKS5_ATYP_IPV4,
+        .Domain(_) => SOCKS5_ATYP_DOMAIN,
+        .Ipv6(_) => SOCKS5_ATYP_IPV6,
+    }
+}
+
+/// Serialized byte length including the leading `ATYP` tag (and domain length byte if `.Domain`).
+@inline(always)
+pub fn Socks5Address.wire_len(addr: Socks5Address) -> u64 {
+    match addr {
+        .Ipv4(_) => 5u64,
+        .Domain(d) => 2u64 + d.len(),
+        .Ipv6(_) => 17u64,
+    }
+}
+
+/// Parsed SOCKS5 address paired with bytes consumed (for standalone address parsing).
+@derive(Copy)
+pub struct ParsedSocks5Address {
+    pub address: Socks5Address
+    pub consumed: u64
+}
+
+/// Parse a SOCKS5 `ATYP + ADDR` sequence starting at `input[at..]` with zero heap allocations.
+@inline
+pub fn parse_socks5_address_at(input: [u8], at: u64) -> ParsedSocks5Address fails { SocksError } {
+    let n: u64 = input.len()
+    if at >= n {
+        fail .Incomplete { needed: 1u64 }
+    }
+    let atyp: u8 = input[at]
+    let rem: u64 = n - at
+    match atyp {
+        0x01u8 => {
+            if rem < 5u64 {
+                fail .Incomplete { needed: 5u64 - rem }
+            }
+            ParsedSocks5Address {
+                address: .Ipv4(Ipv4Addr.from_slice_at(input, at + 1u64)),
+                consumed: 5u64,
+            }
+        },
+        0x03u8 => {
+            if rem < 2u64 {
+                fail .Incomplete { needed: 2u64 - rem }
+            }
+            let dlen: u64 = input[at + 1u64].to_u64()
+            if dlen == 0u64 {
+                fail .InvalidDomainLength { len: 0u64 }
+            }
+            let total: u64 = 2u64 + dlen
+            if rem < total {
+                fail .Incomplete { needed: total - rem }
+            }
+            ParsedSocks5Address {
+                address: .Domain(input[at + 2u64..at + total]),
+                consumed: total,
+            }
+        },
+        0x04u8 => {
+            if rem < 17u64 {
+                fail .Incomplete { needed: 17u64 - rem }
+            }
+            ParsedSocks5Address {
+                address: .Ipv6(Ipv6Addr.from_slice_at(input, at + 1u64)),
+                consumed: 17u64,
+            }
+        },
+        _ => fail .InvalidAddressType { raw: atyp },
+    }
+}
+
+/// Append `ATYP + ADDR` to `out`.
+pub fn encode_socks5_address_into(
+    addr: Socks5Address,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    let start: u64 = out.len()
+    match addr {
+        .Ipv4(ip) => {
+            out.push_byte(SOCKS5_ATYP_IPV4)
+            ip.write_bytes(mut out)
+        },
+        .Domain(dom) => {
+            if dom.len() == 0u64 || dom.len() > 255u64 {
+                fail .InvalidDomainLength { len: dom.len() }
+            }
+            out.push_byte(SOCKS5_ATYP_DOMAIN)
+            out.push_byte(dom.len().to_u8())
+            out.push_bytes(dom)
+        },
+        .Ipv6(ip) => {
+            out.push_byte(SOCKS5_ATYP_IPV6)
+            ip.write_bytes(mut out)
+        },
+    }
+    out.len() - start
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1928 §4 & §6: Requests and Replies
+// ---------------------------------------------------------------------------
+
+/// SOCKS5 command byte (`CONNECT = 1`, `BIND = 2`, `UDP ASSOCIATE = 3`).
+@derive(Copy, Eq, Show)
+pub enum Socks5Command {
+    Connect
+    Bind
+    UdpAssociate
+}
+
+/// Wire command byte (`0x01..=0x03`).
+@inline(always)
+pub fn Socks5Command.to_u8(c: Socks5Command) -> u8 {
+    match c {
+        .Connect => 0x01u8,
+        .Bind => 0x02u8,
+        .UdpAssociate => 0x03u8,
+    }
+}
+
+/// Decode wire command byte (`0x01..=0x03`).
+@inline(always)
+pub fn Socks5Command.from_u8(raw: u8) -> Socks5Command fails { SocksError } {
+    match raw {
+        0x01u8 => .Connect,
+        0x02u8 => .Bind,
+        0x03u8 => .UdpAssociate,
+        _ => fail .InvalidCommand { raw },
+    }
+}
+
+/// SOCKS5 reply code (`REP 0x00..=0x08`, RFC 1928 §6).
+@derive(Copy, Eq, Show)
+pub enum Socks5ReplyCode {
+    Succeeded
+    GeneralFailure
+    ConnectionNotAllowed
+    NetworkUnreachable
+    HostUnreachable
+    ConnectionRefused
+    TtlExpired
+    CommandNotSupported
+    AddressTypeNotSupported
+}
+
+/// Wire `REP` byte (`0x00..=0x08`).
+@inline(always)
+pub fn Socks5ReplyCode.to_u8(r: Socks5ReplyCode) -> u8 {
+    match r {
+        .Succeeded => 0x00u8,
+        .GeneralFailure => 0x01u8,
+        .ConnectionNotAllowed => 0x02u8,
+        .NetworkUnreachable => 0x03u8,
+        .HostUnreachable => 0x04u8,
+        .ConnectionRefused => 0x05u8,
+        .TtlExpired => 0x06u8,
+        .CommandNotSupported => 0x07u8,
+        .AddressTypeNotSupported => 0x08u8,
+    }
+}
+
+/// Decode wire `REP` byte (`0x00..=0x08`).
+@inline(always)
+pub fn Socks5ReplyCode.from_u8(raw: u8) -> Socks5ReplyCode fails { SocksError } {
+    match raw {
+        0x00u8 => .Succeeded,
+        0x01u8 => .GeneralFailure,
+        0x02u8 => .ConnectionNotAllowed,
+        0x03u8 => .NetworkUnreachable,
+        0x04u8 => .HostUnreachable,
+        0x05u8 => .ConnectionRefused,
+        0x06u8 => .TtlExpired,
+        0x07u8 => .CommandNotSupported,
+        0x08u8 => .AddressTypeNotSupported,
+        _ => fail .InvalidReplyCode { raw },
+    }
+}
+
+/// Zero-copy SOCKS5 request (`VER=5`, `CMD`, `RSV=0`, `ATYP`, `DST.ADDR`, `DST.PORT`).
+@derive(Copy)
+pub struct Socks5Request {
+    pub command: Socks5Command
+    pub address: Socks5Address
+    pub port: u16
+    pub consumed: u64
+}
+
+/// Zero-copy SOCKS5 reply (`VER=5`, `REP`, `RSV=0`, `ATYP`, `BND.ADDR`, `BND.PORT`).
+@derive(Copy)
+pub struct Socks5Reply {
+    pub reply: Socks5ReplyCode
+    pub bind_address: Socks5Address
+    pub bind_port: u16
+    pub consumed: u64
+}
+
+/// Parse a SOCKS5 client request with zero heap allocations.
+pub fn parse_socks5_request(input: [u8]) -> Socks5Request fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 6u64 }
+    }
+    if input[0u64] != SOCKS5_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 5u64 }
+    }
+    let command: Socks5Command = Socks5Command.from_u8(input[1u64])?
+    if n < 3u64 {
+        fail .Incomplete { needed: 4u64 }
+    }
+    if input[2u64] != 0u8 {
+        fail .InvalidReservedByte { raw: input[2u64] }
+    }
+    let pa: ParsedSocks5Address = parse_socks5_address_at(input, 3u64)?
+    let port_off: u64 = 3u64 + pa.consumed
+    if n < port_off + 2u64 {
+        fail .Incomplete { needed: (port_off + 2u64) - n }
+    }
+    let port: u16 = std.bytes.load_u16_be(input, port_off)
+    Socks5Request {
+        command,
+        address: pa.address,
+        port,
+        consumed: port_off + 2u64,
+    }
+}
+
+/// Parse a SOCKS5 server reply with zero heap allocations.
+pub fn parse_socks5_reply(input: [u8]) -> Socks5Reply fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 6u64 }
+    }
+    if input[0u64] != SOCKS5_VERSION {
+        fail .InvalidVersion { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 5u64 }
+    }
+    let reply: Socks5ReplyCode = Socks5ReplyCode.from_u8(input[1u64])?
+    if n < 3u64 {
+        fail .Incomplete { needed: 4u64 }
+    }
+    if input[2u64] != 0u8 {
+        fail .InvalidReservedByte { raw: input[2u64] }
+    }
+    let pa: ParsedSocks5Address = parse_socks5_address_at(input, 3u64)?
+    let port_off: u64 = 3u64 + pa.consumed
+    if n < port_off + 2u64 {
+        fail .Incomplete { needed: (port_off + 2u64) - n }
+    }
+    let bind_port: u16 = std.bytes.load_u16_be(input, port_off)
+    Socks5Reply {
+        reply,
+        bind_address: pa.address,
+        bind_port,
+        consumed: port_off + 2u64,
+    }
+}
+
+/// Encode a SOCKS5 request into `out`.
+pub fn encode_socks5_request_into(
+    command: Socks5Command,
+    address: Socks5Address,
+    port: u16,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(command.to_u8())
+    out.push_byte(0u8)
+    let _ = encode_socks5_address_into(address, mut out)?
+    out.push_u16_be(port)
+    out.len() - start
+}
+
+/// Encode a SOCKS5 request into a `Vec<u8>`.
+pub fn encode_socks5_request(
+    command: Socks5Command,
+    address: Socks5Address,
+    port: u16,
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + address.wire_len())
+    let _ = encode_socks5_request_into(command, address, port, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a SOCKS5 reply into `out`.
+pub fn encode_socks5_reply_into(
+    reply: Socks5ReplyCode,
+    bind_address: Socks5Address,
+    bind_port: u16,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    let start: u64 = out.len()
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(reply.to_u8())
+    out.push_byte(0u8)
+    let _ = encode_socks5_address_into(bind_address, mut out)?
+    out.push_u16_be(bind_port)
+    out.len() - start
+}
+
+/// Encode a SOCKS5 reply into a `Vec<u8>`.
+pub fn encode_socks5_reply(
+    reply: Socks5ReplyCode,
+    bind_address: Socks5Address,
+    bind_port: u16,
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + bind_address.wire_len())
+    let _ = encode_socks5_reply_into(reply, bind_address, bind_port, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1928 §7: UDP Relay Datagram Header
+// ---------------------------------------------------------------------------
+
+/// Zero-copy SOCKS5 UDP relay packet header (`RSV=0x0000`, `FRAG`, `ATYP`, `DST.ADDR`, `DST.PORT`)
+/// paired with the trailing `payload` slice.
+@derive(Copy)
+pub struct Socks5UdpHeader {
+    pub frag: u8
+    pub address: Socks5Address
+    pub port: u16
+    pub header_len: u64
+    pub payload: [u8]
+}
+
+/// True iff this datagram is standalone (`FRAG == 0x00`, unfragmented).
+@inline(always)
+pub fn Socks5UdpHeader.is_standalone(u: Socks5UdpHeader) -> bool {
+    u.frag == 0u8
+}
+
+/// Parse a SOCKS5 UDP relay datagram header + payload slice with zero heap allocations.
+pub fn parse_socks5_udp(input: [u8]) -> Socks5UdpHeader fails { SocksError } {
+    let n: u64 = input.len()
+    if n < 1u64 {
+        fail .Incomplete { needed: 10u64 }
+    }
+    if input[0u64] != 0u8 {
+        fail .InvalidReservedByte { raw: input[0u64] }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 9u64 }
+    }
+    if input[1u64] != 0u8 {
+        fail .InvalidReservedByte { raw: input[1u64] }
+    }
+    if n < 3u64 {
+        fail .Incomplete { needed: 7u64 }
+    }
+    let frag: u8 = input[2u64]
+    let pa: ParsedSocks5Address = parse_socks5_address_at(input, 3u64)?
+    let port_off: u64 = 3u64 + pa.consumed
+    if n < port_off + 2u64 {
+        fail .Incomplete { needed: (port_off + 2u64) - n }
+    }
+    let port: u16 = std.bytes.load_u16_be(input, port_off)
+    let hdr_len: u64 = port_off + 2u64
+    Socks5UdpHeader {
+        frag,
+        address: pa.address,
+        port,
+        header_len: hdr_len,
+        payload: input[hdr_len..n],
+    }
+}
+
+/// Encode a SOCKS5 UDP relay datagram (header + payload) into `out`.
+pub fn encode_socks5_udp_into(
+    frag: u8,
+    address: Socks5Address,
+    port: u16,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    let start: u64 = out.len()
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(frag)
+    let _ = encode_socks5_address_into(address, mut out)?
+    out.push_u16_be(port)
+    out.push_bytes(payload)
+    out.len() - start
+}
+
+/// Encode a SOCKS5 UDP relay datagram (header + payload) into a `Vec<u8>`.
+pub fn encode_socks5_udp(
+    frag: u8,
+    address: Socks5Address,
+    port: u16,
+    payload: [u8],
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + address.wire_len() + payload.len())
+    let _ = encode_socks5_udp_into(frag, address, port, payload, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

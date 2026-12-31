@@ -1,0 +1,457 @@
+/// HAProxy PROXY Protocol v1 (strict text format) zero-allocation parser and canonical encoder.
+///
+/// Conforms to `haproxy.org/download/2.9/doc/proxy-protocol.txt` §2.1 and maintains strict
+/// validation parity with `misalcedo/ppp`:
+/// - Exact `"PROXY "` ASCII prefix (case-sensitive)
+/// - Protocols `TCP4`, `TCP6`, `UNKNOWN` (case-sensitive)
+/// - Strict IPv4 (no leading zeros), RFC 4291 IPv6 (with `::` compression), ports `0..=65535` (no leading zeros)
+/// - Single ASCII space (`0x20`) delimiters and `\r\n` terminator
+/// - Maximum header length of `107` bytes including `\r\n`
+/// - Zero heap allocations on parsing (`@budget(max_heap_allocs: 0)` verified)
+namespace socks_proxy_wire
+
+/// Text PROXY Protocol v1 prefix (`"PROXY "`).
+pub const V1_PREFIX: str = "PROXY "
+
+/// Maximum valid length of a PROXY Protocol v1 header line including `\r\n`.
+pub const V1_MAX_LEN: u64 = 107u64
+
+/// Protocol token in a PROXY Protocol v1 header.
+@derive(Copy, Eq, Show)
+pub enum V1Protocol {
+    Tcp4
+    Tcp6
+    Unknown
+}
+
+/// Canonical wire token string for a `V1Protocol`.
+@inline(always)
+pub fn V1Protocol.as_str(p: V1Protocol) -> str {
+    match p {
+        .Tcp4 => "TCP4",
+        .Tcp6 => "TCP6",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Decoded address payload of a PROXY Protocol v1 header.
+@derive(Copy, Eq, Show)
+pub enum V1Addresses {
+    Unknown
+    Tcp4(Ipv4Pair)
+    Tcp6(Ipv6Pair)
+}
+
+/// Return the protocol tag matching these `V1Addresses`.
+@inline(always)
+pub fn V1Addresses.protocol(a: V1Addresses) -> V1Protocol {
+    match a {
+        .Unknown => .Unknown,
+        .Tcp4(_) => .Tcp4,
+        .Tcp6(_) => .Tcp6,
+    }
+}
+
+/// Parsed PROXY Protocol v1 header (zero-allocation, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct V1Header {
+    pub addresses: V1Addresses
+    pub consumed: u64
+}
+
+/// Return the protocol tag (`TCP4`, `TCP6`, or `UNKNOWN`).
+@inline(always)
+pub fn V1Header.protocol(h: V1Header) -> V1Protocol {
+    h.addresses.protocol()
+}
+
+/// Return the exact raw header bytes (`input[0..h.consumed]`) including `\r\n`.
+@inline(always)
+pub fn V1Header.header_bytes(h: V1Header, input: [u8]) -> [u8] {
+    input[0u64..h.consumed]
+}
+
+// ---------------------------------------------------------------------------
+// Internal strict zero-alloc scanner helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_prefix_of_proxy_space(b: [u8]) -> bool {
+    let target: [u8; 6] = [80u8, 82u8, 79u8, 88u8, 89u8, 32u8]
+    let n: u64 = b.len()
+    if n > 6u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn matches_bytes(b: [u8], target: [u8]) -> bool {
+    if b.len() != target.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_partial_protocol(tok: [u8]) -> bool {
+    let n: u64 = tok.len()
+    if n == 0u64 || n > 7u64 {
+        return false
+    }
+    let tcp4: [u8; 4] = [84u8, 67u8, 80u8, 52u8]
+    let tcp6: [u8; 4] = [84u8, 67u8, 80u8, 54u8]
+    let unkn: [u8; 7] = [85u8, 78u8, 75u8, 78u8, 79u8, 87u8, 78u8]
+    if n <= 4u64 {
+        let m4: bool = true
+        let m6: bool = true
+        let i: u64 = 0u64
+        while i < n {
+            if tok[i] != tcp4[i] { m4 = false }
+            if tok[i] != tcp6[i] { m6 = false }
+            i += 1u64
+        }
+        if m4 || m6 {
+            return true
+        }
+    }
+    let mu: bool = true
+    let j: u64 = 0u64
+    while j < n {
+        if tok[j] != unkn[j] {
+            mu = false
+            break
+        }
+        j += 1u64
+    }
+    mu
+}
+
+/// Find the index of the next ASCII space (`0x20`) in `data[start..end]`, or `end` if absent.
+@inline(always)
+priv fn find_space(data: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == 32u8 {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+/// Find the index of the first `'\r'` (`0x0D`) in `data[start..limit]`, or `limit` if absent.
+@inline(always)
+priv fn find_cr(data: [u8], start: u64, limit: u64) -> u64 {
+    let i: u64 = start
+    while i < limit {
+        if data[i] == 13u8 {
+            return i
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Check partial (no `\r\n` yet) v1 input to distinguish valid incomplete prefixes from
+/// immediate terminal errors (invalid prefix or invalid protocol token).
+priv fn check_partial_v1(input: [u8]) -> ProxyError {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return .Incomplete { needed: 0u64 }
+    }
+    if n < 6u64 {
+        if is_prefix_of_proxy_space(input) {
+            return .Incomplete { needed: 0u64 }
+        }
+        return .InvalidPrefix
+    }
+    // Check exact "PROXY "
+    if std.bytes.load_u32_le(input, 0u64) != 0x584F_5250u32
+        || std.bytes.load_u16_le(input, 4u64) != 0x2059u16
+    {
+        return .InvalidPrefix
+    }
+    if n == 6u64 {
+        return .Incomplete { needed: 0u64 }
+    }
+    let sp: u64 = find_space(input, 6u64, n)
+    let proto_tok: [u8] = input[6u64..sp]
+    if sp == n {
+        // Still reading protocol token before space or \r\n
+        if is_partial_protocol(proto_tok) {
+            return .Incomplete { needed: 0u64 }
+        }
+        return .InvalidProtocol { raw: input[6u64] }
+    }
+    // Complete protocol token followed by space
+    let tcp4: [u8; 4] = [84u8, 67u8, 80u8, 52u8]
+    let tcp6: [u8; 4] = [84u8, 67u8, 80u8, 54u8]
+    let unkn: [u8; 7] = [85u8, 78u8, 75u8, 78u8, 79u8, 87u8, 78u8]
+    if matches_bytes(proto_tok, tcp4)
+        || matches_bytes(proto_tok, tcp6)
+        || matches_bytes(proto_tok, unkn)
+    {
+        return .Incomplete { needed: 0u64 }
+    }
+    .InvalidProtocol { raw: if proto_tok.len() > 0u64 { proto_tok[0u64] } else { 32u8 } }
+}
+
+/// Parse a HAProxy PROXY Protocol v1 header from `input` with zero heap allocations.
+///
+/// Fails with `ProxyError.Incomplete` when `input` is a valid prefix awaiting more bytes,
+/// or a terminal `ProxyError` variant on any spec violation.
+pub fn parse_v1(input: [u8]) -> V1Header fails { ProxyError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 0u64 }
+    }
+
+    // Fast-reject non-matching prefix before scanning for \r
+    if n < 6u64 {
+        let cr_short: u64 = find_cr(input, 0u64, n)
+        if cr_short < n {
+            fail .InvalidPrefix
+        }
+        if is_prefix_of_proxy_space(input) {
+            fail .Incomplete { needed: 0u64 }
+        }
+        fail .InvalidPrefix
+    }
+
+    // Verify exact 6-byte prefix "PROXY " using word loads
+    if std.bytes.load_u32_le(input, 0u64) != 0x584F_5250u32
+        || std.bytes.load_u16_le(input, 4u64) != 0x2059u16
+    {
+        fail .InvalidPrefix
+    }
+
+    // Locate '\r' within the 107-byte protocol ceiling
+    let scan_limit: u64 = if n < V1_MAX_LEN { n } else { V1_MAX_LEN }
+    let cr: u64 = find_cr(input, 6u64, scan_limit)
+    if cr == scan_limit {
+        if n >= V1_MAX_LEN {
+            fail .HeaderTooLong { len: n }
+        }
+        fail check_partial_v1(input)
+    }
+
+    // Ensure "\r\n" fits within the 107-byte maximum
+    if cr + 2u64 > V1_MAX_LEN {
+        fail .HeaderTooLong { len: cr + 2u64 }
+    }
+
+    // If '\r' is the last available byte, wait for '\n'
+    if cr + 1u64 >= n {
+        fail .Incomplete { needed: 1u64 }
+    }
+
+    // Must be followed immediately by '\n' (0x0A)
+    if input[cr + 1u64] != 10u8 {
+        fail .InvalidSuffix
+    }
+
+    let consumed: u64 = cr + 2u64
+    let rem_len: u64 = cr - 6u64
+    if rem_len < 4u64 {
+        fail .InvalidProtocol { raw: if rem_len > 0u64 { input[6u64] } else { 13u8 } }
+    }
+
+    // Fast dispatch on first 4 bytes of protocol token
+    let pword: u32 = std.bytes.load_u32_le(input, 6u64)
+
+    // "TCP4" = 0x3450_4354
+    if pword == 0x3450_4354u32 {
+        if rem_len < 5u64 || input[10u64] != 32u8 {
+            fail .InvalidProtocol { raw: 84u8 }
+        }
+        let s1: u64 = find_space(input, 11u64, cr)
+        if s1 == cr {
+            fail .InvalidDestinationAddress
+        }
+        let s2: u64 = find_space(input, s1 + 1u64, cr)
+        if s2 == cr {
+            fail .InvalidSourcePort
+        }
+        let s3: u64 = find_space(input, s2 + 1u64, cr)
+        if s3 == cr {
+            fail .InvalidDestinationPort
+        }
+        let s4: u64 = find_space(input, s3 + 1u64, cr)
+
+        let .Some(src_ip) = parse_ipv4_bytes(input[11u64..s1]) else {
+            fail .InvalidSourceAddress
+        }
+        let .Some(dst_ip) = parse_ipv4_bytes(input[s1 + 1u64..s2]) else {
+            fail .InvalidDestinationAddress
+        }
+        let .Some(src_port) = parse_port_bytes(input[s2 + 1u64..s3]) else {
+            fail .InvalidSourcePort
+        }
+        let .Some(dst_port) = parse_port_bytes(input[s3 + 1u64..s4]) else {
+            fail .InvalidDestinationPort
+        }
+        if s4 != cr {
+            fail .InvalidSuffix
+        }
+        return V1Header {
+            addresses: .Tcp4(Ipv4Pair { src_ip, dst_ip, src_port, dst_port }),
+            consumed,
+        }
+    }
+
+    // "TCP6" = 0x3650_4354
+    if pword == 0x3650_4354u32 {
+        if rem_len < 5u64 || input[10u64] != 32u8 {
+            fail .InvalidProtocol { raw: 84u8 }
+        }
+        let s1: u64 = find_space(input, 11u64, cr)
+        if s1 == cr {
+            fail .InvalidDestinationAddress
+        }
+        let s2: u64 = find_space(input, s1 + 1u64, cr)
+        if s2 == cr {
+            fail .InvalidSourcePort
+        }
+        let s3: u64 = find_space(input, s2 + 1u64, cr)
+        if s3 == cr {
+            fail .InvalidDestinationPort
+        }
+        let s4: u64 = find_space(input, s3 + 1u64, cr)
+
+        let .Some(src_ip) = parse_ipv6_bytes(input[11u64..s1]) else {
+            fail .InvalidSourceAddress
+        }
+        let .Some(dst_ip) = parse_ipv6_bytes(input[s1 + 1u64..s2]) else {
+            fail .InvalidDestinationAddress
+        }
+        let .Some(src_port) = parse_port_bytes(input[s2 + 1u64..s3]) else {
+            fail .InvalidSourcePort
+        }
+        let .Some(dst_port) = parse_port_bytes(input[s3 + 1u64..s4]) else {
+            fail .InvalidDestinationPort
+        }
+        if s4 != cr {
+            fail .InvalidSuffix
+        }
+        return V1Header {
+            addresses: .Tcp6(Ipv6Pair { src_ip, dst_ip, src_port, dst_port }),
+            consumed,
+        }
+    }
+
+    // "UNKNOWN" = "UNKN" (0x4E4B_4E55) + "OWN" (0x4F, 0x57, 0x4E)
+    if rem_len >= 7u64
+        && pword == 0x4E4B_4E55u32
+        && input[10u64] == 79u8
+        && input[11u64] == 87u8
+        && input[12u64] == 78u8
+        && (rem_len == 7u64 || input[13u64] == 32u8)
+    {
+        if !std.bytes.is_valid_utf8_range(input, 6u64, cr) {
+            fail .InvalidUtf8
+        }
+        return V1Header {
+            addresses: .Unknown,
+            consumed,
+        }
+    }
+
+    fail .InvalidProtocol { raw: input[6u64] }
+}
+
+/// Streaming three-way wrapper over `parse_v1` returning `.Complete`, `.Incomplete`, or `.Error`.
+pub fn parse_v1_status(input: [u8]) -> ParseStatus<V1Header> {
+    try {
+        let hdr: V1Header = parse_v1(input)?
+        ParseStatus.Complete { header: hdr, consumed: hdr.consumed }
+    } catch {
+        ProxyError.Incomplete { needed } => ParseStatus.Incomplete { needed },
+        ProxyError.InvalidPrefix => ParseStatus.Error(.InvalidPrefix),
+        ProxyError.HeaderTooLong { len } => ParseStatus.Error(.HeaderTooLong { len }),
+        ProxyError.InvalidUtf8 => ParseStatus.Error(.InvalidUtf8),
+        ProxyError.InvalidProtocol { raw } => ParseStatus.Error(.InvalidProtocol { raw }),
+        ProxyError.InvalidVersion { raw } => ParseStatus.Error(.InvalidVersion { raw }),
+        ProxyError.InvalidCommand { raw } => ParseStatus.Error(.InvalidCommand { raw }),
+        ProxyError.InvalidAddressFamily { raw } => ParseStatus.Error(.InvalidAddressFamily { raw }),
+        ProxyError.InvalidSourceAddress => ParseStatus.Error(.InvalidSourceAddress),
+        ProxyError.InvalidDestinationAddress => ParseStatus.Error(.InvalidDestinationAddress),
+        ProxyError.InvalidSourcePort => ParseStatus.Error(.InvalidSourcePort),
+        ProxyError.InvalidDestinationPort => ParseStatus.Error(.InvalidDestinationPort),
+        ProxyError.InvalidSuffix => ParseStatus.Error(.InvalidSuffix),
+        ProxyError.InvalidAddressesLength { len, required } => ParseStatus.Error(.InvalidAddressesLength { len, required }),
+        ProxyError.TruncatedTlv { kind, declared_len } => ParseStatus.Error(.TruncatedTlv { kind, declared_len }),
+        ProxyError.TlvLeftovers { remaining } => ParseStatus.Error(.TlvLeftovers { remaining }),
+        ProxyError.InvalidTlvLength { kind, len } => ParseStatus.Error(.InvalidTlvLength { kind, len }),
+        ProxyError.Crc32cMismatch { expected, actual } => ParseStatus.Error(.Crc32cMismatch { expected, actual }),
+        ProxyError.BufferTooSmall { required, available } => ParseStatus.Error(.BufferTooSmall { required, available }),
+        ProxyError.PayloadTooLong { len } => ParseStatus.Error(.PayloadTooLong { len }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Encoder v1
+// ---------------------------------------------------------------------------
+
+/// Encode a canonical PROXY Protocol v1 header into `out`, returning the number of bytes written.
+pub fn encode_v1_into(addresses: V1Addresses, mut out: std.bytes.Bytes) -> u64 {
+    let start: u64 = out.len()
+    match addresses {
+        .Unknown => {
+            out.push_str("PROXY UNKNOWN\r\n")
+        },
+        .Tcp4(p) => {
+            out.push_str("PROXY TCP4 ")
+            p.src_ip.write_text(mut out)
+            out.push_byte(32u8)
+            p.dst_ip.write_text(mut out)
+            out.push_byte(32u8)
+            write_dec_u16(p.src_port, mut out)
+            out.push_byte(32u8)
+            write_dec_u16(p.dst_port, mut out)
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+        .Tcp6(p) => {
+            out.push_str("PROXY TCP6 ")
+            p.src_ip.write_text(mut out)
+            out.push_byte(32u8)
+            p.dst_ip.write_text(mut out)
+            out.push_byte(32u8)
+            write_dec_u16(p.src_port, mut out)
+            out.push_byte(32u8)
+            write_dec_u16(p.dst_port, mut out)
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+    }
+    out.len() - start
+}
+
+/// Encode a canonical PROXY Protocol v1 header into a newly allocated `Vec<u8>`.
+pub fn encode_v1(addresses: V1Addresses) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let _ = encode_v1_into(addresses, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a canonical PROXY Protocol v1 header as a `str`.
+pub fn encode_v1_str(addresses: V1Addresses) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let _ = encode_v1_into(addresses, mut out)
+    out.into_str() ?? ""
+}

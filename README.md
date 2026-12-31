@@ -1,0 +1,150 @@
+# `socks_proxy_wire` — Pure Blood HAProxy PROXY Protocol v1/v2 & SOCKS4/4a/5 Wire Codecs
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/socks-proxy-wire@v0.1.0 --name socks_proxy_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Complete, sans-I/O, clean-room pure **Blood `v0.0.26`** wire codecs for **HAProxy PROXY Protocol v1 & v2** (with zero-allocation TLV iteration, SSL sub-TLVs, AWS PrivateLink VPC Endpoint ID, and Castagnoli CRC32C checksum verification) and **SOCKS4 / SOCKS4a / SOCKS5** (RFC 1928 handshake/requests/replies/UDP relay + RFC 1929 Username/Password authentication).
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (stdlib only), zero disk/network I/O — works identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Zero-allocation parsers:** `parse_v1`, `parse_v2`, `parse_header`, `TlvIter` (`@derive(Copy)`), `verify_crc32c`, `parse_socks4_request`, `parse_socks5_request`, and `parse_socks5_udp` all operate directly over `[u8]` with **0 heap allocations** (proved by `@budget(max_heap_allocs: 0)` tests).
+- **Compact `Copy` models:** `V1Header` (56 B), `V2Header` (56 B), and `ProxyHeader` (64 B) avoid 216-byte inline UNIX path copies by referencing UNIX socket slots via zero-copy slices (`unix_src_bytes` / `unix_dst_bytes`).
+- **Strict wire validation:** Parity with `misalcedo/ppp` `2.3.0` and HAProxy 2.9 `proxy-protocol.txt` (leading-zero rejection in IPv4 octets and TCP ports, RFC 4291 IPv6 validation, 107-byte v1 limit, streaming `Incomplete` vs `Complete` vs terminal `Error`).
+
+## Installation
+
+Add `socks_proxy_wire` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_proxy"
+    src: "."
+    deps: [
+        Dep { name: "socks_proxy_wire", git: "https://github.com/Blood-Libs/socks-proxy-wire", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Auto-Detect HAProxy PROXY Protocol v1 or v2 + Verify CRC32C & Walk TLVs
+
+```blood
+let status: socks_proxy_wire.ParseStatus<socks_proxy_wire.ProxyHeader> =
+    socks_proxy_wire.parse_header_status(buf)
+
+match status {
+    .Complete { header: .V1(v1), consumed } => {
+        // v1.addresses is .Tcp4(Ipv4Pair) | .Tcp6(Ipv6Pair) | .Unknown
+    },
+    .Complete { header: .V2(v2), consumed } => {
+        // Verify PP2_TYPE_CRC32C if present (zero allocations via std.hash.crc32c)
+        let _ = v2.verify_crc32c(buf)?
+        let it: socks_proxy_wire.TlvIter = v2.tlvs(buf)
+        loop {
+            let .Some(tlv) = it.next_typed()? else { break }
+            match tlv {
+                .Alpn(proto) => { /* e.g. "h2" */ },
+                .Authority(sni) => { /* e.g. "api.example.com" */ },
+                .Ssl(ssl) => {
+                    let sub: socks_proxy_wire.TlvIter = ssl.sub_tlv_iter()
+                    // Walk SSL_VERSION (0x21), SSL_CN (0x22), SSL_CIPHER (0x23), ...
+                },
+                .AwsVpcEndpointId(vpce) => { /* e.g. "vpce-0123456789abcdef0" */ },
+                _ => {},
+            }
+        }
+    },
+    .Incomplete { needed } => { /* read more bytes and retry */ },
+    .Error(err) => { /* close connection */ },
+}
+```
+
+### Build a PROXY Protocol v2 Header with Automatic CRC32C
+
+```blood
+let sub: socks_proxy_wire.SslSubTlvBuilder = socks_proxy_wire.SslSubTlvBuilder.new()
+sub.push_version("TLSv1.3")?
+sub.push_cipher("TLS_AES_256_GCM_SHA384")?
+
+let b: socks_proxy_wire.V2Builder = socks_proxy_wire.V2Builder.for_ipv4(
+    .Proxy,
+    .Stream,
+    socks_proxy_wire.Ipv4Pair.new(
+        socks_proxy_wire.Ipv4Addr.new(203u8, 0u8, 113u8, 10u8),
+        socks_proxy_wire.Ipv4Addr.new(10u8, 0u8, 0u8, 5u8),
+        52100u16,
+        443u16,
+    ),
+)
+b.push_alpn(std.bytes.of_str("h2").view_of())?
+b.push_authority(std.bytes.of_str("api.example.com").view_of())?
+b.push_ssl(socks_proxy_wire.PP2_CLIENT_SSL, 0u32, sub.as_bytes())?
+b.with_crc32c()?
+let wire: Vec<u8> = b.finish()?
+```
+
+### Parse & Encode SOCKS4a and SOCKS5 (RFC 1928 / RFC 1929 / UDP Relay)
+
+```blood
+// SOCKS4a domain request
+let s4a_wire: Vec<u8> = socks_proxy_wire.encode_socks4a_request(
+    .Connect,
+    std.bytes.of_str("example.com").view_of(),
+    443u16,
+    [],
+)?
+let s4a: socks_proxy_wire.Socks4Request = socks_proxy_wire.parse_socks4_request(s4a_wire.view_of())?
+
+// SOCKS5 CONNECT + UDP relay header (zero allocations)
+let s5_wire: Vec<u8> = socks_proxy_wire.encode_socks5_request(
+    .Connect,
+    .Domain(std.bytes.of_str("api.example.com").view_of()),
+    443u16,
+)?
+let s5: socks_proxy_wire.Socks5Request = socks_proxy_wire.parse_socks5_request(s5_wire.view_of())?
+
+let udp_wire: Vec<u8> = socks_proxy_wire.encode_socks5_udp(
+    0u8,
+    .Ipv4(socks_proxy_wire.Ipv4Addr.new(8u8, 8u8, 8u8, 8u8)),
+    53u16,
+    payload,
+)?
+let udp: socks_proxy_wire.Socks5UdpHeader = socks_proxy_wire.parse_socks5_udp(udp_wire.view_of())?
+```
+
+## Protocol Coverage & Parity
+
+| Protocol / Feature | `socks_proxy_wire` (`v0.1.0`) | `misalcedo/ppp` (`2.3.0`) | Notes |
+|---|---|---|---|
+| PROXY v1 strict text (`TCP4`, `TCP6`, `UNKNOWN`) | Full (zero-alloc) | Full | Exact 107-byte limit, no leading zeros, `\r\n`, streaming `Incomplete` |
+| PROXY v1 canonical encoder | Full (`encode_v1` / `encode_v1_into`) | `Display` | RFC 5952 canonical IPv6 compression |
+| PROXY v2 binary (`LOCAL`/`PROXY`, `UNSPEC`/`INET`/`INET6`/`UNIX`, `UNSPEC`/`STREAM`/`DGRAM`) | Full (zero-alloc) | Full | Compact 56-byte `V2Header`; UNIX slots borrowed zero-copy |
+| PROXY v2 `TlvIter` (`@derive(Copy)`) | Full (zero-alloc) | `TypeLengthValues` | Raw & typed TLV parsing with truncation/leftover errors |
+| PROXY v2 typed TLVs (`ALPN`, `Authority`, `NoOp`, `UniqueId`, `NetNs`, `Custom`) | Full | Raw `Type` constants | Zero-copy slices |
+| PROXY v2 `PP2_TYPE_CRC32C` (`0x03`) verify & auto-emit | Full (`std.hash.crc32c`) | Raw bytes only | Zero-alloc 3-chunk Castagnoli CRC32C; works anywhere in TLV list |
+| PROXY v2 `PP2_TYPE_SSL` (`0x20`) + sub-TLVs (`0x21..0x25`) | Full (`SslTlv` + `SslSubTlvBuilder`) | Raw bytes only | Parses flags, `verify`, and nested sub-TLVs zero-alloc |
+| PROXY v2 AWS PrivateLink (`0xEA` / subtype `0x01`) | Full (`AwsVpcEndpointId`) | Raw bytes only | Decodes `vpce-*` payload zero-copy |
+| Auto-detect v1 / v2 (`parse_header` / `parse_header_status`) | Full | `HeaderResult::parse` | O(1) first-byte dispatch (`0x0D` vs `0x50`) |
+| SOCKS4 & SOCKS4a (`CONNECT`, `BIND`, `0.0.0.x` domain, replies `90..93`) | Full (zero-alloc) | N/A | Bounded NUL scanning (`255` B cap) |
+| SOCKS5 RFC 1928 (`MethodSelection`, `Request`, `Reply`, `UdpHeader`) | Full (zero-alloc) | N/A | IPv4, Domain, IPv6; strict `RSV == 0` |
+| SOCKS5 RFC 1929 (`UsernamePassword` request & reply) | Full (zero-alloc) | N/A | Version `0x01` subnegotiation |
+
+## Known Limitations
+
+- Sans-I/O wire codec only: socket I/O, DNS resolution, TLS handshakes, and GSS-API token exchange (RFC 1961) are intentionally left to the caller's transport layer to keep `caps: []` and `wasm32-unknown-unknown` compatibility.
+- Vendor-specific HAProxy v2 TLVs outside AWS VPC Endpoint ID (`0xEA` subtype `0x01`) — such as Azure LinkID (`0xEE`) or GCP PSC Connection ID (`0xE0`) — are surfaced losslessly via `Tlv.Custom { kind, value }`.
+
+## Verification
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+## License & Credits
+
+Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
+See [NOTICE.md](NOTICE.md) for upstream specification and `misalcedo/ppp` attribution.

@@ -1,0 +1,316 @@
+/// SOCKS4 & SOCKS4a wire protocol zero-allocation parsers and encoders.
+///
+/// Covers:
+/// - `Socks4Request` (`VN=4`, `CD=1 CONNECT | 2 BIND`, `DSTPORT u16 BE`, `DSTIP [u8;4]`,
+///   NUL-terminated `USERID`, and **SOCKS4a** NUL-terminated `DOMAIN` when `DSTIP == 0.0.0.x` with `x != 0`)
+/// - `Socks4Reply` (`VN=0`, `CD=90..93`, `DSTPORT u16 BE`, `DSTIP [u8;4]`)
+namespace socks_proxy_wire
+
+/// SOCKS4 request version byte (`0x04`).
+pub const SOCKS4_VERSION: u8 = 0x04u8
+
+/// SOCKS4 reply version byte (`0x00`).
+pub const SOCKS4_REPLY_VERSION: u8 = 0x00u8
+
+/// Maximum scanned length for NUL-terminated `USERID` in SOCKS4 requests (anti-DoS cap).
+pub const SOCKS4_MAX_USERID_LEN: u64 = 255u64
+
+/// Maximum domain name length in SOCKS4a requests.
+pub const SOCKS4A_MAX_DOMAIN_LEN: u64 = 255u64
+
+/// SOCKS4 / SOCKS4a command code (`CONNECT = 1`, `BIND = 2`).
+@derive(Copy, Eq, Show)
+pub enum Socks4Command {
+    Connect
+    Bind
+}
+
+/// Wire command byte (`1` or `2`).
+@inline(always)
+pub fn Socks4Command.to_u8(c: Socks4Command) -> u8 {
+    match c {
+        .Connect => 1u8,
+        .Bind => 2u8,
+    }
+}
+
+/// Decode a wire byte (`1..=2`) into a `Socks4Command`.
+@inline(always)
+pub fn Socks4Command.from_u8(raw: u8) -> Socks4Command fails { SocksError } {
+    match raw {
+        1u8 => .Connect,
+        2u8 => .Bind,
+        _ => fail .InvalidCommand { raw },
+    }
+}
+
+/// SOCKS4 / SOCKS4a reply status code (`90..=93`).
+@derive(Copy, Eq, Show)
+pub enum Socks4ReplyCode {
+    /// `90` (`0x5A`): request granted.
+    Granted
+    /// `91` (`0x5B`): request rejected or failed.
+    RejectedOrFailed
+    /// `92` (`0x5C`): request rejected because SOCKS server cannot connect to identd on the client.
+    IdentdUnreachable
+    /// `93` (`0x5D`): request rejected because client program and identd report different user-ids.
+    IdentdMismatch
+}
+
+/// Wire reply code byte (`90..=93`).
+@inline(always)
+pub fn Socks4ReplyCode.to_u8(c: Socks4ReplyCode) -> u8 {
+    match c {
+        .Granted => 90u8,
+        .RejectedOrFailed => 91u8,
+        .IdentdUnreachable => 92u8,
+        .IdentdMismatch => 93u8,
+    }
+}
+
+/// Decode a wire byte (`90..=93`) into a `Socks4ReplyCode`.
+@inline(always)
+pub fn Socks4ReplyCode.from_u8(raw: u8) -> Socks4ReplyCode fails { SocksError } {
+    match raw {
+        90u8 => .Granted,
+        91u8 => .RejectedOrFailed,
+        92u8 => .IdentdUnreachable,
+        93u8 => .IdentdMismatch,
+        _ => fail .InvalidReplyCode { raw },
+    }
+}
+
+/// Destination target of a SOCKS4 (IPv4) or SOCKS4a (domain name) request.
+@derive(Copy)
+pub enum Socks4Target {
+    Ipv4(Ipv4Addr)
+    Domain([u8])
+}
+
+/// Parsed SOCKS4 / SOCKS4a client request (zero-allocation, `@derive(Copy)`).
+@derive(Copy)
+pub struct Socks4Request {
+    pub command: Socks4Command
+    pub dst_port: u16
+    pub dst_ip: Ipv4Addr
+    pub userid: [u8]
+    pub target: Socks4Target
+    pub consumed: u64
+}
+
+/// True iff this request used the SOCKS4a domain extension (`DSTIP == 0.0.0.x`, `x != 0`).
+@inline(always)
+pub fn Socks4Request.is_socks4a(r: Socks4Request) -> bool {
+    r.target is .Domain(_)
+}
+
+/// Parsed 8-byte SOCKS4 / SOCKS4a server reply (`@derive(Copy, Eq, Show)`).
+@derive(Copy, Eq, Show)
+pub struct Socks4Reply {
+    pub code: Socks4ReplyCode
+    pub dst_port: u16
+    pub dst_ip: Ipv4Addr
+}
+
+/// Find NUL (`0x00`) starting at `start` up to `max_len` bytes before the NUL.
+/// Returns `.Some(nul_index)` when found, `.None` if input ended early (incomplete),
+/// or fails with `MissingNullTerminator` if `max_len` bytes passed without NUL.
+@inline
+priv fn scan_nul_bounded(input: [u8], start: u64, max_len: u64) -> Option<u64> fails { SocksError } {
+    let n: u64 = input.len()
+    let limit: u64 = start + max_len
+    let scan_end: u64 = if n < limit + 1u64 { n } else { limit + 1u64 }
+    let i: u64 = start
+    while i < scan_end {
+        if input[i] == 0u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if n > limit {
+        fail .MissingNullTerminator
+    }
+    .None
+}
+
+/// Parse a SOCKS4 or SOCKS4a request from `input` with zero heap allocations.
+///
+/// Automatically detects the **SOCKS4a** extension whenever `DSTIP` matches `0.0.0.x` (`x != 0`),
+/// reading the second NUL-terminated domain string.
+pub fn parse_socks4_request(input: [u8]) -> Socks4Request fails { SocksError } {
+    let n: u64 = input.len()
+    if n < 1u64 {
+        fail .Incomplete { needed: 9u64 }
+    }
+    let vn: u8 = input[0u64]
+    if vn != SOCKS4_VERSION {
+        fail .InvalidVersion { raw: vn }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 7u64 }
+    }
+    let command: Socks4Command = Socks4Command.from_u8(input[1u64])?
+    if n < 9u64 {
+        fail .Incomplete { needed: 9u64 - n }
+    }
+    let dst_port: u16 = std.bytes.load_u16_be(input, 2u64)
+    let dst_ip: Ipv4Addr = Ipv4Addr.from_slice_at(input, 4u64)
+
+    let .Some(uid_nul) = scan_nul_bounded(input, 8u64, SOCKS4_MAX_USERID_LEN)? else {
+        fail .Incomplete { needed: 1u64 }
+    }
+    let userid: [u8] = input[8u64..uid_nul]
+    let after_uid: u64 = uid_nul + 1u64
+
+    if dst_ip.is_socks4a_sentinel() {
+        let .Some(dom_nul) = scan_nul_bounded(input, after_uid, SOCKS4A_MAX_DOMAIN_LEN)? else {
+            fail .Incomplete { needed: 1u64 }
+        }
+        let dom_len: u64 = dom_nul - after_uid
+        if dom_len == 0u64 {
+            fail .InvalidDomainLength { len: 0u64 }
+        }
+        return Socks4Request {
+            command,
+            dst_port,
+            dst_ip,
+            userid,
+            target: .Domain(input[after_uid..dom_nul]),
+            consumed: dom_nul + 1u64,
+        }
+    }
+
+    Socks4Request {
+        command,
+        dst_port,
+        dst_ip,
+        userid,
+        target: .Ipv4(dst_ip),
+        consumed: after_uid,
+    }
+}
+
+/// Parse an 8-byte SOCKS4 / SOCKS4a server reply with zero heap allocations.
+pub fn parse_socks4_reply(input: [u8]) -> Socks4Reply fails { SocksError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: 8u64 }
+    }
+    let vn: u8 = input[0u64]
+    if vn != SOCKS4_REPLY_VERSION {
+        fail .InvalidVersion { raw: vn }
+    }
+    if n < 2u64 {
+        fail .Incomplete { needed: 7u64 }
+    }
+    let code: Socks4ReplyCode = Socks4ReplyCode.from_u8(input[1u64])?
+    if n < 8u64 {
+        fail .Incomplete { needed: 8u64 - n }
+    }
+    let dst_port: u16 = std.bytes.load_u16_be(input, 2u64)
+    let dst_ip: Ipv4Addr = Ipv4Addr.from_slice_at(input, 4u64)
+    Socks4Reply { code, dst_port, dst_ip }
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS4 / SOCKS4a Encoders
+// ---------------------------------------------------------------------------
+
+priv fn contains_nul(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Encode a SOCKS4 (IPv4) request into `out`, returning the number of bytes written.
+pub fn encode_socks4_request_into(
+    command: Socks4Command,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    userid: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    if userid.len() > SOCKS4_MAX_USERID_LEN || contains_nul(userid) {
+        fail .InvalidFieldLength { len: userid.len() }
+    }
+    let start: u64 = out.len()
+    out.push_byte(SOCKS4_VERSION)
+    out.push_byte(command.to_u8())
+    out.push_u16_be(dst_port)
+    dst_ip.write_bytes(mut out)
+    out.push_bytes(userid)
+    out.push_byte(0u8)
+    out.len() - start
+}
+
+/// Encode a SOCKS4 (IPv4) request into a `Vec<u8>`.
+pub fn encode_socks4_request(
+    command: Socks4Command,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    userid: [u8],
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + userid.len())
+    let _ = encode_socks4_request_into(command, dst_ip, dst_port, userid, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a SOCKS4a (domain name) request into `out` using sentinel IP `0.0.0.1`.
+pub fn encode_socks4a_request_into(
+    command: Socks4Command,
+    domain: [u8],
+    dst_port: u16,
+    userid: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { SocksError } {
+    if userid.len() > SOCKS4_MAX_USERID_LEN || contains_nul(userid) {
+        fail .InvalidFieldLength { len: userid.len() }
+    }
+    if domain.len() == 0u64 || domain.len() > SOCKS4A_MAX_DOMAIN_LEN || contains_nul(domain) {
+        fail .InvalidDomainLength { len: domain.len() }
+    }
+    let start: u64 = out.len()
+    out.push_byte(SOCKS4_VERSION)
+    out.push_byte(command.to_u8())
+    out.push_u16_be(dst_port)
+    Ipv4Addr.new(0u8, 0u8, 0u8, 1u8).write_bytes(mut out)
+    out.push_bytes(userid)
+    out.push_byte(0u8)
+    out.push_bytes(domain)
+    out.push_byte(0u8)
+    out.len() - start
+}
+
+/// Encode a SOCKS4a (domain name) request into a `Vec<u8>`.
+pub fn encode_socks4a_request(
+    command: Socks4Command,
+    domain: [u8],
+    dst_port: u16,
+    userid: [u8],
+) -> Vec<u8> fails { SocksError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + userid.len() + domain.len())
+    let _ = encode_socks4a_request_into(command, domain, dst_port, userid, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode an 8-byte SOCKS4 / SOCKS4a server reply into `out`.
+pub fn encode_socks4_reply_into(reply: Socks4Reply, mut out: std.bytes.Bytes) -> u64 {
+    let start: u64 = out.len()
+    out.push_byte(SOCKS4_REPLY_VERSION)
+    out.push_byte(reply.code.to_u8())
+    out.push_u16_be(reply.dst_port)
+    reply.dst_ip.write_bytes(mut out)
+    out.len() - start
+}
+
+/// Encode an 8-byte SOCKS4 / SOCKS4a server reply into a `Vec<u8>`.
+pub fn encode_socks4_reply(reply: Socks4Reply) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let _ = encode_socks4_reply_into(reply, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

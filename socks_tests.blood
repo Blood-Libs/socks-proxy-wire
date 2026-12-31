@@ -1,0 +1,361 @@
+/// Unit tests and zero-allocation budget proofs for SOCKS4, SOCKS4a (`socks4.blood`),
+/// and SOCKS5 RFC 1928 / RFC 1929 / UDP relay (`socks5.blood`).
+namespace socks_proxy_wire
+
+priv fn socks_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "socks4_connect_bind_and_replies" {
+    // Classic SOCKS4 CONNECT with userid "fred"
+    let wire: Vec<u8> = encode_socks4_request(
+        .Connect,
+        Ipv4Addr.new(66u8, 102u8, 7u8, 99u8),
+        80u16,
+        std.bytes.of_str("fred").view_of(),
+    )?
+    let expected: [u8; 13] = [
+        4u8, 1u8, 0u8, 80u8, 66u8, 102u8, 7u8, 99u8,
+        102u8, 114u8, 101u8, 100u8, 0u8,
+    ]
+    assert socks_bytes_eq(wire.view_of(), expected)
+
+    let req: Socks4Request = parse_socks4_request(wire.view_of())?
+    assert req.command == .Connect
+    assert req.dst_port == 80u16
+    assert req.dst_ip == Ipv4Addr.new(66u8, 102u8, 7u8, 99u8)
+    assert socks_bytes_eq(req.userid, std.bytes.of_str("fred").view_of())
+    assert !req.is_socks4a()
+    assert req.target is .Ipv4(ip) && ip == req.dst_ip
+    assert req.consumed == 13u64
+
+    // Empty userid + BIND + trailing data
+    let bind_raw: [u8; 11] = [4u8, 2u8, 0x1Fu8, 0x90u8, 10u8, 0u8, 0u8, 5u8, 0u8, 0xAAu8, 0xBBu8]
+    let breq: Socks4Request = parse_socks4_request(bind_raw)?
+    assert breq.command == .Bind && breq.dst_port == 8080u16 && breq.userid.len() == 0u64 && breq.consumed == 9u64
+
+    // All 4 SOCKS4 reply codes (90..=93)
+    let codes: [Socks4ReplyCode; 4] = [.Granted, .RejectedOrFailed, .IdentdUnreachable, .IdentdMismatch]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let rep: Socks4Reply = Socks4Reply {
+            code: codes[i],
+            dst_port: (1000u64 + i).to_u16(),
+            dst_ip: Ipv4Addr.new(10u8, 0u8, 0u8, (i + 1u64).to_u8()),
+        }
+        let enc: Vec<u8> = encode_socks4_reply(rep)
+        assert enc.len() == 8u64 && enc[0u64] == 0u8
+        let dec: Socks4Reply = parse_socks4_reply(enc.view_of())?
+        assert dec == rep
+        i += 1u64
+    }
+}
+
+test "socks4a_domain_extension_and_errors" {
+    let wire: Vec<u8> = encode_socks4a_request(
+        .Connect,
+        std.bytes.of_str("example.com").view_of(),
+        443u16,
+        std.bytes.of_str("alice").view_of(),
+    )?
+    let req: Socks4Request = parse_socks4_request(wire.view_of())?
+    assert req.is_socks4a()
+    assert req.dst_ip == Ipv4Addr.new(0u8, 0u8, 0u8, 1u8)
+    assert req.dst_port == 443u16
+    assert socks_bytes_eq(req.userid, std.bytes.of_str("alice").view_of())
+    assert req.target is .Domain(d) && socks_bytes_eq(d, std.bytes.of_str("example.com").view_of())
+    assert req.consumed == wire.len()
+
+    // 0.0.0.0 is NOT SOCKS4a (x == 0)
+    let zero_ip: [u8; 9] = [4u8, 1u8, 0u8, 80u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let zreq: Socks4Request = parse_socks4_request(zero_ip)?
+    assert !zreq.is_socks4a() && zreq.consumed == 9u64
+
+    // SOCKS4a with empty domain must fail with InvalidDomainLength
+    let empty_dom: [u8; 10] = [4u8, 1u8, 0u8, 80u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8]
+    let got_empty_dom: bool = try {
+        let _ = parse_socks4_request(empty_dom)?
+        false
+    } catch {
+        SocksError.InvalidDomainLength { len: 0u64 } => true,
+        _ => ?,
+    }
+    assert got_empty_dom
+
+    // Reply with VN != 0 fails InvalidVersion
+    let bad_rep: [u8; 8] = [4u8, 90u8, 0u8, 80u8, 127u8, 0u8, 0u8, 1u8]
+    let got_bad_ver: bool = try {
+        let _ = parse_socks4_reply(bad_rep)?
+        false
+    } catch {
+        SocksError.InvalidVersion { raw: 4u8 } => true,
+        _ => ?,
+    }
+    assert got_bad_ver
+}
+
+test "socks5_method_selection_and_rfc1929_userpass" {
+    let methods: [Socks5AuthMethod; 3] = [.NoAuth, .GssApi, .UsernamePassword]
+    let req_bytes: Vec<u8> = encode_method_selection_request(methods)?
+    assert socks_bytes_eq(req_bytes.view_of(), [0x05u8, 0x03u8, 0x00u8, 0x01u8, 0x02u8])
+
+    let mreq: MethodSelectionRequest = parse_method_selection_request(req_bytes.view_of())?
+    assert mreq.len() == 3u64 && mreq.consumed == 5u64
+    assert mreq.has_method(.NoAuth) && mreq.has_method(.UsernamePassword)
+    assert !mreq.has_method(.NoAcceptable)
+    assert mreq.method_at(1u64) == .GssApi
+
+    let mrep_bytes: Vec<u8> = encode_method_selection_reply(MethodSelectionReply { method: .UsernamePassword })
+    assert socks_bytes_eq(mrep_bytes.view_of(), [0x05u8, 0x02u8])
+    let mrep: MethodSelectionReply = parse_method_selection_reply(mrep_bytes.view_of())?
+    assert mrep.method == .UsernamePassword
+
+    // Empty methods rejected
+    let got_empty: bool = try {
+        let _ = parse_method_selection_request([0x05u8, 0x00u8])?
+        false
+    } catch {
+        SocksError.EmptyMethods => true,
+        _ => ?,
+    }
+    assert got_empty
+
+    // RFC 1929 Username/Password request & reply
+    let auth_bytes: Vec<u8> = encode_username_password_request(
+        std.bytes.of_str("ops-user").view_of(),
+        std.bytes.of_str("s3cr3t!").view_of(),
+    )?
+    let areq: UsernamePasswordRequest = parse_username_password_request(auth_bytes.view_of())?
+    assert areq.consumed == auth_bytes.len()
+    assert socks_bytes_eq(areq.username, std.bytes.of_str("ops-user").view_of())
+    assert socks_bytes_eq(areq.password, std.bytes.of_str("s3cr3t!").view_of())
+
+    let ok_rep: Vec<u8> = encode_username_password_reply(UsernamePasswordReply { status: 0u8 })
+    let fail_rep: Vec<u8> = encode_username_password_reply(UsernamePasswordReply { status: 1u8 })
+    assert parse_username_password_reply(ok_rep.view_of())?.is_success()
+    assert !parse_username_password_reply(fail_rep.view_of())?.is_success()
+}
+
+test "socks5_requests_replies_all_address_types_and_errors" {
+    // IPv4 CONNECT
+    let r4_wire: Vec<u8> = encode_socks5_request(.Connect, .Ipv4(Ipv4Addr.new(93u8, 184u8, 216u8, 34u8)), 443u16)?
+    assert r4_wire.len() == 10u64
+    let r4: Socks5Request = parse_socks5_request(r4_wire.view_of())?
+    assert r4.command == .Connect && r4.port == 443u16 && r4.consumed == 10u64
+    assert r4.address is .Ipv4(ip) && ip == Ipv4Addr.new(93u8, 184u8, 216u8, 34u8)
+
+    // Domain BIND
+    let rdom_wire: Vec<u8> = encode_socks5_request(.Bind, .Domain(std.bytes.of_str("proxy.example.net").view_of()), 8443u16)?
+    let rdom: Socks5Request = parse_socks5_request(rdom_wire.view_of())?
+    assert rdom.command == .Bind && rdom.port == 8443u16 && rdom.consumed == rdom_wire.len()
+    assert rdom.address is .Domain(d) && socks_bytes_eq(d, std.bytes.of_str("proxy.example.net").view_of())
+
+    // IPv6 UDP ASSOCIATE
+    let v6: Ipv6Addr = Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16])
+    let r6_wire: Vec<u8> = encode_socks5_request(.UdpAssociate, .Ipv6(v6), 1080u16)?
+    assert r6_wire.len() == 22u64
+    let r6: Socks5Request = parse_socks5_request(r6_wire.view_of())?
+    assert r6.command == .UdpAssociate && r6.port == 1080u16 && r6.consumed == 22u64
+    assert r6.address is .Ipv6(ip6) && ip6 == v6
+
+    // All 9 RFC 1928 reply codes 0x00..=0x08
+    let reps: [Socks5ReplyCode; 9] = [
+        .Succeeded, .GeneralFailure, .ConnectionNotAllowed, .NetworkUnreachable,
+        .HostUnreachable, .ConnectionRefused, .TtlExpired, .CommandNotSupported,
+        .AddressTypeNotSupported,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let w: Vec<u8> = encode_socks5_reply(reps[i], .Ipv4(Ipv4Addr.localhost()), 1080u16)?
+        let d: Socks5Reply = parse_socks5_reply(w.view_of())?
+        assert d.reply == reps[i] && d.bind_port == 1080u16
+        i += 1u64
+    }
+
+    // Non-zero RSV rejected
+    let bad_rsv: [u8; 10] = [5u8, 1u8, 1u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8]
+    let got_rsv: bool = try {
+        let _ = parse_socks5_request(bad_rsv)?
+        false
+    } catch {
+        SocksError.InvalidReservedByte { raw: 1u8 } => true,
+        _ => ?,
+    }
+    assert got_rsv
+
+    // Invalid ATYP rejected
+    let bad_atyp: [u8; 10] = [5u8, 1u8, 0u8, 2u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8]
+    let got_atyp: bool = try {
+        let _ = parse_socks5_request(bad_atyp)?
+        false
+    } catch {
+        SocksError.InvalidAddressType { raw: 2u8 } => true,
+        _ => ?,
+    }
+    assert got_atyp
+}
+
+test "socks5_udp_relay_header_ipv4_domain_ipv6" {
+    let payload: Vec<u8> = std.bytes.of_str("dns-query-payload")
+    let u4_wire: Vec<u8> = encode_socks5_udp(0u8, .Ipv4(Ipv4Addr.new(8u8, 8u8, 8u8, 8u8)), 53u16, payload.view_of())?
+    let u4: Socks5UdpHeader = parse_socks5_udp(u4_wire.view_of())?
+    assert u4.is_standalone() && u4.port == 53u16 && u4.header_len == 10u64
+    assert u4.address is .Ipv4(ip) && ip == Ipv4Addr.new(8u8, 8u8, 8u8, 8u8)
+    assert socks_bytes_eq(u4.payload, payload.view_of())
+
+    let udom_wire: Vec<u8> = encode_socks5_udp(1u8, .Domain(std.bytes.of_str("dns.google").view_of()), 53u16, [0x12u8, 0x34u8])?
+    let udom: Socks5UdpHeader = parse_socks5_udp(udom_wire.view_of())?
+    assert !udom.is_standalone() && udom.frag == 1u8 && udom.port == 53u16
+    assert udom.address is .Domain(d) && socks_bytes_eq(d, std.bytes.of_str("dns.google").view_of())
+    assert socks_bytes_eq(udom.payload, [0x12u8, 0x34u8])
+
+    let u6_wire: Vec<u8> = encode_socks5_udp(0u8, .Ipv6(Ipv6Addr.localhost()), 5353u16, [])?
+    let u6: Socks5UdpHeader = parse_socks5_udp(u6_wire.view_of())?
+    assert u6.header_len == 22u64 && u6.payload.len() == 0u64
+
+    // Non-zero RSV[1] rejected
+    let bad_udp: [u8; 10] = [0u8, 1u8, 0u8, 1u8, 8u8, 8u8, 8u8, 8u8, 0u8, 53u8]
+    let got_rsv: bool = try {
+        let _ = parse_socks5_udp(bad_udp)?
+        false
+    } catch {
+        SocksError.InvalidReservedByte { raw: 1u8 } => true,
+        _ => ?,
+    }
+    assert got_rsv
+}
+
+@budget(max_heap_allocs: 0)
+priv fn socks_zero_alloc_parse_all(
+    s4_raw: [u8],
+    s4a_raw: [u8],
+    s5_meth_raw: [u8],
+    s5_auth_raw: [u8],
+    s5_req_raw: [u8],
+    s5_udp_raw: [u8],
+) -> u64 fails { SocksError } {
+    let r4: Socks4Request = parse_socks4_request(s4_raw)?
+    let r4a: Socks4Request = parse_socks4_request(s4a_raw)?
+    let m5: MethodSelectionRequest = parse_method_selection_request(s5_meth_raw)?
+    let a5: UsernamePasswordRequest = parse_username_password_request(s5_auth_raw)?
+    let q5: Socks5Request = parse_socks5_request(s5_req_raw)?
+    let u5: Socks5UdpHeader = parse_socks5_udp(s5_udp_raw)?
+    r4.consumed + r4a.consumed + m5.consumed + a5.consumed + q5.consumed + u5.header_len + u5.payload.len()
+}
+
+test "socks4_and_socks5_zero_heap_allocs_budget" {
+    let s4_raw: Vec<u8> = encode_socks4_request(.Connect, Ipv4Addr.new(1u8, 1u8, 1u8, 1u8), 443u16, std.bytes.of_str("u").view_of())?
+    let s4a_raw: Vec<u8> = encode_socks4a_request(.Connect, std.bytes.of_str("one.one.one.one").view_of(), 443u16, [])?
+    let s5_meth_raw: Vec<u8> = encode_method_selection_request([.NoAuth, .UsernamePassword])?
+    let s5_auth_raw: Vec<u8> = encode_username_password_request(std.bytes.of_str("user").view_of(), std.bytes.of_str("pass").view_of())?
+    let s5_req_raw: Vec<u8> = encode_socks5_request(.Connect, .Domain(std.bytes.of_str("api.example.com").view_of()), 443u16)?
+    let s5_udp_raw: Vec<u8> = encode_socks5_udp(0u8, .Ipv6(Ipv6Addr.localhost()), 53u16, [1u8, 2u8, 3u8, 4u8])?
+
+    let sum: u64 = socks_zero_alloc_parse_all(
+        s4_raw.view_of(),
+        s4a_raw.view_of(),
+        s5_meth_raw.view_of(),
+        s5_auth_raw.view_of(),
+        s5_req_raw.view_of(),
+        s5_udp_raw.view_of(),
+    )?
+    assert sum == s4_raw.len() + s4a_raw.len() + s5_meth_raw.len() + s5_auth_raw.len() + s5_req_raw.len() + s5_udp_raw.len()
+}
+
+test "socks4_streaming_incomplete_prefixes" {
+    let full: Vec<u8> = encode_socks4a_request(
+        .Connect,
+        std.bytes.of_str("tor.example.org").view_of(),
+        9050u16,
+        std.bytes.of_str("bob").view_of(),
+    )?
+    // Every strict prefix 0..full.len()-1 must return Incomplete
+    let k: u64 = 0u64
+    while k < full.len() {
+        let is_inc: bool = try {
+            let _ = parse_socks4_request(full.view_of()[0u64..k])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        k += 1u64
+    }
+
+    let rep_full: Vec<u8> = encode_socks4_reply(Socks4Reply {
+        code: .Granted,
+        dst_port: 80u16,
+        dst_ip: Ipv4Addr.localhost(),
+    })
+    let j: u64 = 0u64
+    while j < rep_full.len() {
+        let is_inc: bool = try {
+            let _ = parse_socks4_reply(rep_full.view_of()[0u64..j])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        j += 1u64
+    }
+}
+
+test "socks5_streaming_incomplete_prefixes_all_frames" {
+    let mreq: Vec<u8> = encode_method_selection_request([.NoAuth, .UsernamePassword])?
+    let i: u64 = 0u64
+    while i < mreq.len() {
+        let is_inc: bool = try {
+            let _ = parse_method_selection_request(mreq.view_of()[0u64..i])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        i += 1u64
+    }
+
+    let auth: Vec<u8> = encode_username_password_request(std.bytes.of_str("alice").view_of(), std.bytes.of_str("pw").view_of())?
+    let j: u64 = 0u64
+    while j < auth.len() {
+        let is_inc: bool = try {
+            let _ = parse_username_password_request(auth.view_of()[0u64..j])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        j += 1u64
+    }
+
+    let req: Vec<u8> = encode_socks5_request(.Connect, .Domain(std.bytes.of_str("host.local").view_of()), 443u16)?
+    let k: u64 = 0u64
+    while k < req.len() {
+        let is_inc: bool = try {
+            let _ = parse_socks5_request(req.view_of()[0u64..k])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        k += 1u64
+    }
+
+    let udp: Vec<u8> = encode_socks5_udp(0u8, .Ipv6(Ipv6Addr.localhost()), 53u16, [])?
+    let m: u64 = 0u64
+    while m < udp.len() {
+        let is_inc: bool = try {
+            let _ = parse_socks5_udp(udp.view_of()[0u64..m])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+        m += 1u64
+    }
+}

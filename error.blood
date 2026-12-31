@@ -1,0 +1,113 @@
+/// Error taxonomies and streaming parse outcome types for HAProxy PROXY Protocol v1/v2
+/// and SOCKS4 / SOCKS4a / SOCKS5 wire codecs.
+///
+/// Every error type is `@derive(Copy, Eq, Show)` and performs zero heap allocation so
+/// zero-allocation parsers and `@budget(max_heap_allocs: 0)` proofs remain allocation-free
+/// even along error paths.
+namespace socks_proxy_wire
+
+/// Recoverable error returned when decoding or encoding HAProxy PROXY Protocol v1 or v2
+/// headers, TLVs, or CRC32C checksums.
+@derive(Copy, Eq, Show)
+pub enum ProxyError {
+    /// Input does not yet contain a complete header; retry when more bytes arrive.
+    /// `needed` is the minimum additional byte count when known, or `0` for delimiter-framed v1.
+    Incomplete { pub needed: u64 }
+    /// Input does not start with a valid v1 `"PROXY "` or v2 12-byte binary signature.
+    InvalidPrefix
+    /// Text v1 header exceeded the 107-byte protocol maximum without `\r\n`.
+    HeaderTooLong { pub len: u64 }
+    /// Text v1 header contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// Unrecognized v1 protocol token (expected `TCP4`, `TCP6`, or `UNKNOWN`)
+    /// or invalid v2 transport protocol nibble (expected `0..=2`).
+    InvalidProtocol { pub raw: u8 }
+    /// Binary v2 version nibble was not `0x20` (version 2).
+    InvalidVersion { pub raw: u8 }
+    /// Binary v2 command nibble was not `0x00` (`Local`) or `0x01` (`Proxy`).
+    InvalidCommand { pub raw: u8 }
+    /// Binary v2 address family nibble was not `0x00`, `0x10`, `0x20`, or `0x30`.
+    InvalidAddressFamily { pub raw: u8 }
+    /// Text v1 source IPv4 or IPv6 address failed strict validation.
+    InvalidSourceAddress
+    /// Text v1 destination IPv4 or IPv6 address failed strict validation.
+    InvalidDestinationAddress
+    /// Text v1 source TCP port failed strict `0..=65535` (no leading zeros) validation.
+    InvalidSourcePort
+    /// Text v1 destination TCP port failed strict `0..=65535` (no leading zeros) validation.
+    InvalidDestinationPort
+    /// Text v1 header did not terminate cleanly with `\r\n` (e.g. extra spaces or `\r` without `\n`).
+    InvalidSuffix
+    /// Binary v2 payload length `len` is smaller than the `required` address family size.
+    InvalidAddressesLength { pub len: u64, pub required: u64 }
+    /// Binary v2 TLV declared `declared_len` bytes, exceeding the remaining TLV slice.
+    TruncatedTlv { pub kind: u8, pub declared_len: u16 }
+    /// Binary v2 TLV section ended with 1 or 2 trailing bytes (smaller than the 3-byte TLV header).
+    TlvLeftovers { pub remaining: u64 }
+    /// Typed TLV payload length violated specification constraints (e.g. CRC32C != 4, SSL < 5).
+    InvalidTlvLength { pub kind: u8, pub len: u16 }
+    /// Binary v2 `PP2_TYPE_CRC32C` (`0x03`) checksum did not match the computed Castagnoli CRC32C.
+    Crc32cMismatch { pub expected: u32, pub actual: u32 }
+    /// Caller-provided fixed buffer or encoded field could not hold the serialized bytes.
+    BufferTooSmall { pub required: u64, pub available: u64 }
+    /// Binary v2 payload or single TLV length exceeded the `u16` wire limit (`65535` bytes).
+    PayloadTooLong { pub len: u64 }
+}
+
+/// True iff this `ProxyError` represents an incomplete streaming buffer rather than a terminal error.
+@inline(always)
+pub fn ProxyError.is_incomplete(e: ProxyError) -> bool {
+    e is .Incomplete { .. }
+}
+
+/// True iff this `ProxyError` is terminal (more bytes will not make the input valid).
+@inline(always)
+pub fn ProxyError.is_terminal(e: ProxyError) -> bool {
+    !(e is .Incomplete { .. })
+}
+
+/// Three-way streaming parse outcome distinguishing complete headers, incomplete buffers,
+/// and terminal protocol errors without relying on exceptions.
+@derive(Copy, Eq, Show)
+pub enum ParseStatus<T> {
+    /// Complete header parsed, consuming `consumed` bytes from the input slice.
+    Complete { pub header: T, pub consumed: u64 }
+    /// Input is a valid prefix of a header; read more bytes and retry.
+    Incomplete { pub needed: u64 }
+    /// Terminal protocol error; the connection should be rejected.
+    Error(ProxyError)
+}
+
+/// Recoverable error returned when decoding or encoding SOCKS4, SOCKS4a, or SOCKS5
+/// (RFC 1928, RFC 1929, UDP relay) wire frames.
+@derive(Copy, Eq, Show)
+pub enum SocksError {
+    /// Input ended before the complete SOCKS message was received.
+    Incomplete { pub needed: u64 }
+    /// Unexpected protocol version byte (`4`/`0` for SOCKS4, `5` for SOCKS5, `1` for RFC 1929).
+    InvalidVersion { pub raw: u8 }
+    /// Unrecognized SOCKS4 (`1..=2`) or SOCKS5 (`1..=3`) command byte.
+    InvalidCommand { pub raw: u8 }
+    /// Unrecognized SOCKS4 (`90..=93`) or SOCKS5 (`0..=8`) reply status code.
+    InvalidReplyCode { pub raw: u8 }
+    /// Non-zero reserved byte (`RSV`) in SOCKS5 request/reply or UDP relay header.
+    InvalidReservedByte { pub raw: u8 }
+    /// Unrecognized SOCKS5 address type byte `ATYP` (expected `0x01`, `0x03`, or `0x04`).
+    InvalidAddressType { pub raw: u8 }
+    /// SOCKS5 method selection request listed `NMETHODS == 0` methods.
+    EmptyMethods
+    /// Domain name was empty or exceeded 255 bytes (or contained an embedded NUL byte).
+    InvalidDomainLength { pub len: u64 }
+    /// RFC 1929 username or password length exceeded 255 bytes, or `NMETHODS` exceeded 255.
+    InvalidFieldLength { pub len: u64 }
+    /// SOCKS4 `USERID` or SOCKS4a `DOMAIN` exceeded the maximum scan bound without a NUL byte.
+    MissingNullTerminator
+    /// Input buffer or target output buffer was smaller than required.
+    BufferTooSmall { pub required: u64, pub available: u64 }
+}
+
+/// True iff this `SocksError` represents an incomplete streaming message.
+@inline(always)
+pub fn SocksError.is_incomplete(e: SocksError) -> bool {
+    e is .Incomplete { .. }
+}

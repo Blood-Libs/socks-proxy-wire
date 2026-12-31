@@ -1,0 +1,279 @@
+/// Property-based round-trip tests and zero-trap fuzzing using `std.Tape` for
+/// HAProxy PROXY Protocol v1/v2 (+ TLVs & CRC32C) and SOCKS4/4a/5 wire codecs.
+namespace socks_proxy_wire
+
+priv fn prop_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn draw_ipv4(mut t: std.Tape) -> Ipv4Addr {
+    Ipv4Addr.new(
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+    )
+}
+
+priv fn draw_ipv6(mut t: std.Tape) -> Ipv6Addr {
+    let segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        // Bias toward zeros so RFC 5952 compression runs are heavily exercised
+        let mode: u64 = t.pick(3u64)
+        segs[i] = if mode == 0u64 { 0u16 } else { t.pick(65536u64).to_u16() }
+        i += 1u64
+    }
+    Ipv6Addr.from_segments(segs)
+}
+
+priv fn draw_ascii_bytes(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u8> {
+    let span: u64 = max_len - min_len + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = (97u64 + t.pick(26u64)).to_u8()
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_ip_text_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let ip4: Ipv4Addr = draw_ipv4(mut t)
+        let s4: str = ip4.to_str()
+        assert parse_ipv4_bytes(std.bytes.of_str(s4).view_of()) == .Some(ip4)
+
+        let ip6: Ipv6Addr = draw_ipv6(mut t)
+        let s6: str = ip6.to_str()
+        assert parse_ipv6_bytes(std.bytes.of_str(s6).view_of()) == .Some(ip6)
+    }
+}
+
+test "prop_proxy_v1_roundtrip_and_prefix_incomplete" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let mode: u64 = t.pick(3u64)
+        let addr: V1Addresses = if mode == 0u64 {
+            .Unknown
+        } else if mode == 1u64 {
+            .Tcp4(Ipv4Pair.new(draw_ipv4(mut t), draw_ipv4(mut t), t.pick(65536u64).to_u16(), t.pick(65536u64).to_u16()))
+        } else {
+            .Tcp6(Ipv6Pair.new(draw_ipv6(mut t), draw_ipv6(mut t), t.pick(65536u64).to_u16(), t.pick(65536u64).to_u16()))
+        }
+        let wire: Vec<u8> = encode_v1(addr)
+        let parsed: ProxyHeader = parse_header(wire.view_of())?
+        assert parsed == .V1(V1Header { addresses: addr, consumed: wire.len() })
+
+        // Every strict prefix of a valid v1 header must yield Incomplete
+        let cut: u64 = t.pick(wire.len())
+        let is_inc: bool = try {
+            let _ = parse_v1(wire.view_of()[0u64..cut])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+    }
+}
+
+test "prop_proxy_v2_roundtrip_tlvs_crc32c_and_tamper" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let cmd: V2Command = if t.pick(2u64) == 0u64 { .Local } else { .Proxy }
+        let proto: V2Protocol = match t.pick(3u64) {
+            0u64 => .Unspec,
+            1u64 => .Stream,
+            _ => .Dgram,
+        }
+        let fam_mode: u64 = t.pick(4u64)
+        let b: V2Builder = if fam_mode == 0u64 {
+            V2Builder.for_unspec(cmd, proto)
+        } else if fam_mode == 1u64 {
+            V2Builder.for_ipv4(
+                cmd,
+                proto,
+                Ipv4Pair.new(draw_ipv4(mut t), draw_ipv4(mut t), t.pick(65536u64).to_u16(), t.pick(65536u64).to_u16()),
+            )
+        } else if fam_mode == 2u64 {
+            V2Builder.for_ipv6(
+                cmd,
+                proto,
+                Ipv6Pair.new(draw_ipv6(mut t), draw_ipv6(mut t), t.pick(65536u64).to_u16(), t.pick(65536u64).to_u16()),
+            )
+        } else {
+            let sp: Vec<u8> = draw_ascii_bytes(mut t, 1u64, 24u64)
+            let dp: Vec<u8> = draw_ascii_bytes(mut t, 1u64, 24u64)
+            V2Builder.for_unix(cmd, proto, sp.view_of(), dp.view_of())?
+        }
+
+        let alpn: Vec<u8> = draw_ascii_bytes(mut t, 2u64, 8u64)
+        let auth: Vec<u8> = draw_ascii_bytes(mut t, 3u64, 16u64)
+        b.push_alpn(alpn.view_of())?
+        b.push_authority(auth.view_of())?
+        let has_crc: bool = t.pick(2u64) == 1u64
+        if has_crc {
+            b.with_crc32c()?
+        }
+        let vpce: Vec<u8> = draw_ascii_bytes(mut t, 4u64, 16u64)
+        b.push_aws_vpce_id(vpce.view_of())?
+
+        let wire: Vec<u8> = b.finish()?
+        let ph: ProxyHeader = parse_header(wire.view_of())?
+        let .V2(h) = ph else { assert false; return }
+        assert h.command == cmd && h.protocol == proto && h.consumed() == wire.len()
+
+        // Verify TLVs decode cleanly
+        let it: TlvIter = h.tlvs(wire.view_of())
+        let seen: u64 = 0u64
+        loop {
+            let .Some(tlv) = it.next_typed()? else { break }
+            let _ = tlv
+            seen += 1u64
+        }
+        let want_tlvs: u64 = if has_crc { 4u64 } else { 3u64 }
+        assert seen == want_tlvs
+
+        if has_crc {
+            assert h.verify_crc32c(wire.view_of())? is .Some(_)
+            // Flip a byte in payload: CRC32C must either fail validation or disappear if its type byte was flipped
+            let flip_at: u64 = 16u64 + t.pick(wire.len() - 16u64)
+            let bad: Vec<u8> = wire.clone()
+            bad[flip_at] = bad[flip_at] ^ 0x80u8
+            let hb: V2Header = parse_v2(bad.view_of())?
+            let caught: bool = try {
+                let res: Option<u32> = hb.verify_crc32c(bad.view_of())?
+                res is .None
+            } catch {
+                ProxyError.Crc32cMismatch { .. }
+                | ProxyError.TruncatedTlv { .. }
+                | ProxyError.TlvLeftovers { .. }
+                | ProxyError.InvalidTlvLength { .. } => true,
+                _ => ?,
+            }
+            assert caught
+        }
+
+        // Strict prefix truncation must always yield Incomplete
+        let cut: u64 = t.pick(wire.len())
+        let is_inc: bool = try {
+            let _ = parse_v2(wire.view_of()[0u64..cut])?
+            false
+        } catch {
+            e => e.is_incomplete(),
+        }
+        assert is_inc
+    }
+}
+
+test "prop_socks4_and_socks5_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let uid: Vec<u8> = draw_ascii_bytes(mut t, 0u64, 12u64)
+        let dom: Vec<u8> = draw_ascii_bytes(mut t, 1u64, 24u64)
+        let port: u16 = t.pick(65536u64).to_u16()
+        let cmd4: Socks4Command = if t.pick(2u64) == 0u64 { .Connect } else { .Bind }
+
+        // SOCKS4a round-trip
+        let s4a_w: Vec<u8> = encode_socks4a_request(cmd4, dom.view_of(), port, uid.view_of())?
+        let s4a: Socks4Request = parse_socks4_request(s4a_w.view_of())?
+        assert s4a.command == cmd4 && s4a.dst_port == port && s4a.consumed == s4a_w.len()
+        assert prop_eq(s4a.userid, uid.view_of())
+        assert s4a.target is .Domain(d) && prop_eq(d, dom.view_of())
+
+        // SOCKS5 request + UDP round-trip across IPv4/Domain/IPv6
+        let cmd5: Socks5Command = match t.pick(3u64) {
+            0u64 => .Connect,
+            1u64 => .Bind,
+            _ => .UdpAssociate,
+        }
+        let amode: u64 = t.pick(3u64)
+        let addr5: Socks5Address = if amode == 0u64 {
+            .Ipv4(draw_ipv4(mut t))
+        } else if amode == 1u64 {
+            .Domain(dom.view_of())
+        } else {
+            .Ipv6(draw_ipv6(mut t))
+        }
+        let req5_w: Vec<u8> = encode_socks5_request(cmd5, addr5, port)?
+        let req5: Socks5Request = parse_socks5_request(req5_w.view_of())?
+        assert req5.command == cmd5 && req5.port == port && req5.consumed == req5_w.len()
+
+        let pay: Vec<u8> = draw_raw_bytes(mut t, 24u64)
+        let frag: u8 = t.pick(4u64).to_u8()
+        let udp_w: Vec<u8> = encode_socks5_udp(frag, addr5, port, pay.view_of())?
+        let udp: Socks5UdpHeader = parse_socks5_udp(udp_w.view_of())?
+        assert udp.frag == frag && udp.port == port && prop_eq(udp.payload, pay.view_of())
+    }
+}
+
+priv fn fuzz_v2_and_tlvs(sl: [u8]) -> u64 fails { ProxyError } {
+    let h2: V2Header = parse_v2(sl)?
+    let _ = h2.verify_crc32c(sl)?
+    let it: TlvIter = h2.tlvs(sl)
+    let cnt: u64 = 0u64
+    loop {
+        let .Some(tlv) = it.next_typed()? else { break }
+        let _ = tlv
+        cnt += 1u64
+    }
+    cnt
+}
+
+test "prop_fuzz_all_parsers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_raw_bytes(mut t, 140u64)
+        let sl: [u8] = raw.view_of()
+
+        // Must never trap on arbitrary bytes; count every clean return (Ok or structured Err)
+        let _ = parse_header_status(sl)
+        let _ = parse_v1_status(sl)
+        completed += 2u64
+
+        let r_v2: Result<u64, ProxyError> = try fuzz_v2_and_tlvs(sl)
+        completed += if r_v2.is_ok() || r_v2.is_err() { 1u64 } else { 0u64 }
+
+        let r4q: Result<Socks4Request, SocksError> = try parse_socks4_request(sl)
+        let r4r: Result<Socks4Reply, SocksError> = try parse_socks4_reply(sl)
+        let rmq: Result<MethodSelectionRequest, SocksError> = try parse_method_selection_request(sl)
+        let rmr: Result<MethodSelectionReply, SocksError> = try parse_method_selection_reply(sl)
+        let ruq: Result<UsernamePasswordRequest, SocksError> = try parse_username_password_request(sl)
+        let rur: Result<UsernamePasswordReply, SocksError> = try parse_username_password_reply(sl)
+        let r5q: Result<Socks5Request, SocksError> = try parse_socks5_request(sl)
+        let r5r: Result<Socks5Reply, SocksError> = try parse_socks5_reply(sl)
+        let r5u: Result<Socks5UdpHeader, SocksError> = try parse_socks5_udp(sl)
+
+        if r4q.is_ok() || r4q.is_err() { completed += 1u64 }
+        if r4r.is_ok() || r4r.is_err() { completed += 1u64 }
+        if rmq.is_ok() || rmq.is_err() { completed += 1u64 }
+        if rmr.is_ok() || rmr.is_err() { completed += 1u64 }
+        if ruq.is_ok() || ruq.is_err() { completed += 1u64 }
+        if rur.is_ok() || rur.is_err() { completed += 1u64 }
+        if r5q.is_ok() || r5q.is_err() { completed += 1u64 }
+        if r5r.is_ok() || r5r.is_err() { completed += 1u64 }
+        if r5u.is_ok() || r5u.is_err() { completed += 1u64 }
+    }
+    assert completed == 48u64 * 12u64
+}
