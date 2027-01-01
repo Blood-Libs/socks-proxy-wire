@@ -1,0 +1,27 @@
+# socks-proxy-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc HAProxy PROXY Protocol v1/v2 (+ all TLVs & CRC32C) and SOCKS4/4a/5 (RFC 1928/1929 + UDP) sans-I/O wire codec
+
+- Version: v0.1.0
+- Package name: socks_proxy_wire
+- Install: `blood pkg add github:Blood-Libs/socks-proxy-wire@v0.1.0 --name socks_proxy_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/socks-proxy-wire
+- Docs: https://blood-libs.github.io/socks-proxy-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.172 ms vs Rust 0.312 ms (1.82x Rust/Blood)
+- WASM32: Blood 0.200 ms vs Rust 0.424 ms
+- Native ELF: Blood 180.9 KiB vs Rust 312.8 KiB (-42%)
+- Peak RSS: Blood 1924 KiB vs Rust 2200 KiB (-13%)
+
+## Modules (6 source files, 4505 LOC, 46 pub fn)
+- `addr.blood` (682 LOC, 4 pub fn, 5 pub types)
+- `error.blood` (113 LOC, 0 pub fn, 3 pub types)
+- `proxy_v1.blood` (457 LOC, 5 pub fn, 5 pub types)
+- `proxy_v2.blood` (915 LOC, 6 pub fn, 37 pub types)
+- `socks4.blood` (316 LOC, 8 pub fn, 9 pub types)
+- `socks5.blood` (731 LOC, 23 pub fn, 17 pub types)
