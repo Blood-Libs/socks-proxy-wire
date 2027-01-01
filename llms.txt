@@ -25,3 +25,6 @@
 - `proxy_v2.blood` (915 LOC, 6 pub fn, 37 pub types)
 - `socks4.blood` (316 LOC, 8 pub fn, 9 pub types)
 - `socks5.blood` (731 LOC, 23 pub fn, 17 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
