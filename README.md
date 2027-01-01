@@ -1,8 +1,18 @@
 # `socks_proxy_wire` — Pure Blood HAProxy PROXY Protocol v1/v2 & SOCKS4/4a/5 Wire Codecs
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/socks-proxy-wire@v0.1.0 --name socks_proxy_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/socks-proxy-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/socks-proxy-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/socks-proxy-wire@v0.1.0 --name socks_proxy_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/socks-proxy-wire/](https://blood-libs.github.io/socks-proxy-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.172 ms | 0.312 ms | **Blood 1.82× faster** |
+| WASM32 `Oz` gz | 33.5 KiB | 13.8 KiB | +142% |
+| Native ELF / RSS | 180.9 KiB / 1924 KiB | 312.8 KiB / 2200 KiB | -42% ELF |
+| LLVM Tests | 28/28 passed (0.91s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, sans-I/O, clean-room pure **Blood `v0.0.26`** wire codecs for **HAProxy PROXY Protocol v1 & v2** (with zero-allocation TLV iteration, SSL sub-TLVs, AWS PrivateLink VPC Endpoint ID, and Castagnoli CRC32C checksum verification) and **SOCKS4 / SOCKS4a / SOCKS5** (RFC 1928 handshake/requests/replies/UDP relay + RFC 1929 Username/Password authentication).
 
